@@ -14,6 +14,7 @@ import sys
 
 APP_NAME = "DTV Tools"
 APP_VERSION = "1.5.0"
+APP_VERSION = "1.3.2"
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--cli":
@@ -26,10 +27,10 @@ import time  # noqa: E402
 import re  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from PySide6.QtCore import QRectF, QSettings, QSize, QStandardPaths, Qt, QTime, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import QAction, QActionGroup, QColor, QGuiApplication, QIcon, QPainter, QPalette  # noqa: E402
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSettings, QSize, QStandardPaths, Qt, QTime, QTimer, Signal  # noqa: E402
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPen  # noqa: E402
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,  # noqa: E402
-                               QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
+                               QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
                                QStackedWidget, QStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTimeEdit, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget, QListWidget, QListWidgetItem, QFileDialog, QInputDialog, QMenu)
@@ -41,8 +42,9 @@ from dtv_gui_dash import DashLiveCard  # noqa: E402
 from dtv_gui_update import build_dialog as build_update_dialog, due as update_due, worth_showing as update_worth  # noqa: E402
 from dtv_gui_runner import PROTOCOL, Job, Runner, core_fingerprint, hide_console, program_and_prefix  # noqa: E402
 from dtv_gui_style import AccentButton, FluentStyle, accent_of, apply_backdrop, apply_fluent, mica_supported  # noqa: E402
+from dtv_gui_widgets import FormLayout as QFormLayout  # noqa: E402,F811  (formulários com o texto centralizado na linha)
 from dtv_gui_widgets import (CardBox, WheelGuard, svg_icon, fit_view, AvailabilityChart, Collapsible, Colors, CutTimeline, FileEdit, ImagePreview, ItemList,  # noqa: E402
-                             SpeakerDiagram, StatusIcon, TaskPanel, TracksChart, fmt_clock, fmt_hms, human, muted_label, mix)
+                             SpeakerDiagram, StatusIcon, TaskPanel, TracksChart, fmt_clock, fmt_hms, human, muted_label, mix, ActionBar, ContentFrame, set_px, tone)
 
 
 def left(*widgets) -> QHBoxLayout:
@@ -109,15 +111,18 @@ class Page(QWidget):
         root.setSpacing(0)
         head = QWidget()
         hl = QVBoxLayout(head)
-        hl.setContentsMargins(26, 20, 26, 8)
-        hl.setSpacing(2)
+        hl.setContentsMargins(32, 24, 32, 0)          # mockup: página com 24 × 32
+        hl.setSpacing(4)
         t = QLabel(self.title)
-        f = t.font()
-        f.setPointSizeF(f.pointSizeF() * 1.45)
-        f.setBold(True)
-        t.setFont(f)
+        set_px(t, 28, QFont.Weight.DemiBold)          # título 28/36 seminegrito
+        t.setMinimumHeight(36)
         hl.addWidget(t)
-        hl.addWidget(muted_label(self.subtitle, small=False))
+        sub = QLabel(self.subtitle)                   # subtítulo 14/20, cinza claro
+        sub.setWordWrap(True)
+        set_px(sub, 14)
+        tone(sub, 0.75)
+        hl.addWidget(sub)
+        self.title_lb, self.subtitle_lb = t, sub
         root.addWidget(head)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -126,19 +131,18 @@ class Page(QWidget):
         self.scroll.viewport().setAutoFillBackground(False)
         self.body = QWidget()
         self.body_lay = QVBoxLayout(self.body)
-        self.body_lay.setContentsMargins(26, 8, 26, 16)
-        self.body_lay.setSpacing(12)
+        self.body_lay.setContentsMargins(32, 16, 32, 24)
+        self.body_lay.setSpacing(16)
         self.scroll.setWidget(self.body)
         self.body.setAutoFillBackground(False)      # QScrollArea.setWidget liga o preenchimento: sem desligar, o conteúdo fica opaco e esconde o Mica
         root.addWidget(self.scroll, 1)
-        foot = QFrame()
-        foot.setFrameShape(QFrame.Shape.NoFrame)
-        self.footer = QHBoxLayout(foot)
-        self.footer.setContentsMargins(26, 10, 26, 12)
-        self.msg = QLabel("")
-        self.msg.setWordWrap(True)
-        self.footer.addWidget(self.msg, 1)
-        root.addWidget(foot)
+        self.bar = ActionBar()                        # barra de comandos fixa: dica, Atividade, Parar, secundário, principal
+        self.footer = self.bar.lay
+        self.msg = self.bar.hint
+        self.stop_btn = self.bar.stop
+        self.stop_btn.clicked.connect(self._stop_clicked)
+        self.bar.activity.clicked.connect(lambda: self.win.toggle_activity())
+        root.addWidget(self.bar)
         self.build(self.body_lay)
         self.body_lay.addStretch(1)
 
@@ -161,16 +165,31 @@ class Page(QWidget):
         b.clicked.connect(slot)
         if default:
             b.setDefault(True)
-        self.footer.addWidget(b)
+        self.bar.set_primary(b)
         self.action_buttons.append(b)
         return b
 
+    def secondary(self, b: QPushButton) -> QPushButton:
+        """Botão secundário da barra de comandos (à esquerda do principal)."""
+        self.bar.add_secondary(b)
+        self.action_buttons.append(b)
+        return b
+
+    def set_hint(self, text: str, warn: bool = False):
+        """Dica à esquerda da barra: cinza; amarela quando explica por que o botão principal está desabilitado."""
+        self.bar.set_hint(text, "warn" if warn else "")
+
     def show_error(self, text: str):
-        c = Colors(self)
-        pal = self.msg.palette()
-        pal.setColor(QPalette.ColorRole.WindowText, c.err)
-        self.msg.setPalette(pal)
-        self.msg.setText(text)
+        self.bar.set_hint(text, "err" if text else "")
+
+    def set_running(self, on: bool, label: str = ""):
+        self.bar.stop.setVisible(on)
+        if on:
+            self.bar.stop.setText(label or "Parar")
+
+    def _stop_clicked(self):
+        self.win.panel._stop_clicked()
+        self.bar.stop.setText(self.win.panel.stop_btn.text())
 
     def set_busy(self, busy: bool):
         self._busy = busy
@@ -193,10 +212,11 @@ class Page(QWidget):
             return
         self.run(jobs)
 
-    @staticmethod
-    def group(title: str) -> tuple:
+    label_w = 0                                    # largura da coluna de rótulos desta página (0 = 130 px do mockup)
+
+    def group(self, title: str, label_w: int = 0) -> tuple:
         g = CardBox(title)
-        return g, g.form()
+        return g, g.form(label_w or self.label_w)
 
     def remember(self, prefix: str, widgets: dict):
         """Guarda e restaura, sem o usuário pedir, o valor dos campos (QSettings 'prefix/nome'). Valor ausente = fica o padrão do campo."""
@@ -1208,6 +1228,7 @@ class CutPage(Page):
 class TranscodePage(Page):
     title = "Recodificar"
     subtitle = "Recodificação de MP4 single-track (VVC com LCEVC embutido + MPEG-H) com opção de seleção de faixas de áudio do MPEG-H"
+    label_w = 150
 
     def build(self, lay):
         g = CardBox("Arquivos de entrada")
@@ -1345,8 +1366,7 @@ class TranscodePage(Page):
         self.primary("Recodificar", lambda: self.run_built(lambda: self.build_jobs(False)))
         dry = QPushButton("Mostrar comando")
         dry.clicked.connect(lambda: self.run_built(lambda: self.build_jobs(True)))
-        self.footer.addWidget(dry)
-        self.action_buttons.append(dry)
+        self.secondary(dry)
 
     def scan(self):
         files = self.files.values()
@@ -1639,32 +1659,101 @@ class FramePage(Page):
     title = "Captura de frame"
     subtitle = "Salva frames do vídeo como imagem HDR nativa e/ou SDR com tone mapping"
 
+    @staticmethod
+    def _caption(text: str, w: QWidget) -> QWidget:
+        """Rótulo de 13 px acima do campo (o mockup usa campos lado a lado com o rótulo em cima)."""
+        box = QWidget()
+        v = QVBoxLayout(box)
+        v.setContentsMargins(0, 0, 0, 0)
+        v.setSpacing(6)
+        lb = QLabel(text)
+        set_px(lb, 13)
+        tone(lb, 0.77)
+        v.addWidget(lb)
+        v.addWidget(w)
+        return box
+
     def build(self, lay):
-        top = QHBoxLayout()
-        top.setSpacing(12)
-        left = QVBoxLayout()
+        # ── Quadro ──
         g, f = self.group("Quadro")
         self.input = FileEdit("open", VIDEO_FILTER, "MP4 single-track", key="fr_in")
-        self.by_time = QRadioButton("Por tempo")
-        self.by_frame = QRadioButton("Por nº do quadro")
+        self.by_time = QRadioButton("Tempo")
+        self.by_frame = QRadioButton("Nº do quadro")
         self.by_time.setChecked(True)
         self.time = QLineEdit("00:00:10.000")
         self.frame_no = self.spin(1, 10_000_000, 1)
+        mono = self.time.font()
+        mono.setFamilies(["Cascadia Mono", "Consolas", "Menlo", "DejaVu Sans Mono", "monospace"])
+        for w in (self.time, self.frame_no):
+            w.setFont(mono)
+        self.pos_stack = QStackedWidget()
+        self.pos_stack.addWidget(self.time)
+        self.pos_stack.addWidget(self.frame_no)
+        self.pos_stack.setFixedWidth(200)
+        self.pos_stack.setFixedHeight(32)
+        self.by_frame.toggled.connect(lambda on: self.pos_stack.setCurrentIndex(1 if on else 0))
         self.nolcevc = QCheckBox("A fonte não tem LCEVC")
         self.slow = QCheckBox("Seek lento (decodifica do início; mais seguro)")
         f.addRow("Entrada", self.input)
-        f.addRow(self.by_time, self.time)
-        f.addRow(self.by_frame, self.frame_no)
-        f.addRow("", self.nolcevc)
-        f.addRow("", self.slow)
+        pos = QHBoxLayout()
+        pos.setSpacing(16)
+        pos.addWidget(self.by_time)
+        pos.addWidget(self.by_frame)
+        pos.addSpacing(8)
+        pos.addWidget(self.pos_stack)
+        pos.addStretch(1)
+        f.addRow("Capturar por", pos)
+        f.addRow("", left(self.nolcevc, self.slow))
         lay.addWidget(g)
-        g, f = self.group("Arquivos")
-        self.hdr_png = QCheckBox("HDR · PNG 16 bits (BT.2020 / PQ)")
+
+        # ── Pré-visualização + Tone mapping ──
+        gp = CardBox("Pré-visualização (SDR) · atualiza a cada ajuste")
+        row = QHBoxLayout()
+        row.setSpacing(24)
+        pv = QVBoxLayout()
+        self.preview = ImagePreview(max_h=540)             # 960x540: o quadro da prévia é gerado nesse tamanho
+        self.preview.setMinimumHeight(320)
+        pv.addWidget(self.preview)
+        self.preview_info = muted_label("")
+        pv.addWidget(self.preview_info)
+        pv.addStretch(1)
+        row.addLayout(pv, 1)
+        tm = QWidget()
+        tm.setFixedWidth(330)
+        tl = QGridLayout(tm)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.setHorizontalSpacing(12)
+        tl.setVerticalSpacing(12)
+        th = QLabel("Tone mapping SDR")
+        set_px(th, 14, QFont.Weight.DemiBold)
+        tl.addWidget(th, 0, 0, 1, 2)
+        self.tm = QComboBox()
+        for t in ("mobius", "hable", "reinhard", "clip"):
+            self.tm.addItem(t, t)
+        self.white = self.spin(50, 1000, 203, 1, 0, suffix=" nits")
+        self.peak = self.spin(0, 10000, 0, 50, 0, special="Automático (MaxCLL)", suffix=" nits")
+        self.exposure = self.spin(-5, 5, 0, 0.25, 2, suffix=" EV")
+        self.desat = self.spin(0, 10, 0, 0.25, 2, special="Desligado")      # decisão: mantém o número (sem a lista Desligado/Suave/Forte)
+        self.sat = self.spin(0, 3, 1, 0.05, 2)
+        tl.addWidget(self._caption("Curva", self.tm), 1, 0, 1, 2)
+        tl.addWidget(self._caption("Branco SDR", self.white), 2, 0)
+        tl.addWidget(self._caption("Pico HDR", self.peak), 2, 1)
+        tl.addWidget(self._caption("Exposição", self.exposure), 3, 0)
+        tl.addWidget(self._caption("Saturação", self.sat), 3, 1)
+        tl.addWidget(self._caption("Dessaturar realces", self.desat), 4, 0, 1, 2)
+        tl.setRowStretch(5, 1)
+        row.addWidget(tm, 0, Qt.AlignmentFlag.AlignTop)
+        gp.body.addLayout(row)
+        lay.addWidget(gp)
+
+        # ── Arquivos ──
+        g = CardBox("Arquivos")
+        self.hdr_png = QCheckBox("PNG 16 bits (BT.2020 / PQ)")
         self.hdr_png.setChecked(True)
-        self.hdr_avif = QCheckBox("HDR · AVIF 10 bits")
-        self.sdr_png = QCheckBox("SDR · PNG")
+        self.hdr_avif = QCheckBox("AVIF 10 bits")
+        self.sdr_png = QCheckBox("PNG")
         self.sdr_png.setChecked(True)
-        self.sdr_jpg = QCheckBox("SDR · JPG")
+        self.sdr_jpg = QCheckBox("JPG")
         self.jpgq = self.spin(1, 95, 95)
         self.avif_crf = self.spin(0, 63, 18)
         self.avif_chroma = QComboBox()
@@ -1672,53 +1761,133 @@ class FramePage(Page):
         self.avif_chroma.addItem("4:2:0 (mais compatível)", "420")
         self.outdir = FileEdit("dir", placeholder="Mesma pasta do arquivo de entrada", key="fr_out")
         self.overwrite = QCheckBox("Substituir arquivos existentes")
+        boxes = QHBoxLayout()
+        boxes.setSpacing(16)
+        for title, items in (("HDR nativo", (self.hdr_png, self.hdr_avif)), ("SDR", (self.sdr_png, self.sdr_jpg))):
+            gb = QGroupBox(title)
+            gl = QVBoxLayout(gb)
+            gl.setSpacing(8)
+            for w in items:
+                gl.addWidget(w)
+            boxes.addWidget(gb, 1)
+        g.body.addLayout(boxes)
+        cols = QHBoxLayout()
+        cols.setSpacing(16)
+        for cap, w in (("Qualidade JPG", self.jpgq), ("AVIF · CRF", self.avif_crf), ("AVIF · croma", self.avif_chroma)):
+            cols.addWidget(self._caption(cap, w), 1)
+        g.body.addLayout(cols)
+        fo = g.form()
+        fo.addRow("Pasta de saída", self.outdir)
+        fo.addRow("", self.overwrite)
+        lay.addWidget(g)
         for w in (self.hdr_png, self.hdr_avif, self.sdr_png, self.sdr_jpg):
-            f.addRow("", w)
-        f.addRow("Qualidade JPG", self.jpgq)
-        f.addRow("AVIF · CRF", self.avif_crf)
-        f.addRow("AVIF · croma", self.avif_chroma)
-        f.addRow("Pasta de saída", self.outdir)
-        f.addRow("", self.overwrite)
-        left.addWidget(g)
-        top.addLayout(left, 1)
-
-        right = QVBoxLayout()
-        g, f = self.group("Tone mapping SDR")
-        self.tm = QComboBox()
-        for t in ("mobius", "hable", "reinhard", "clip"):
-            self.tm.addItem(t, t)
-        self.white = self.spin(50, 1000, 203, 1, 0, suffix=" nits")
-        self.peak = self.spin(0, 10000, 0, 50, 0, special="Automático (MaxCLL)", suffix=" nits")
-        self.exposure = self.spin(-5, 5, 0, 0.25, 2, suffix=" EV")
-        self.desat = self.spin(0, 10, 0, 0.25, 2, special="Desligado")
-        self.sat = self.spin(0, 3, 1, 0.05, 2)
-        f.addRow("Curva", self.tm)
-        f.addRow("Branco SDR", self.white)
-        f.addRow("Pico HDR", self.peak)
-        f.addRow("Exposição", self.exposure)
-        f.addRow("Dessaturar realces", self.desat)
-        f.addRow("Saturação", self.sat)
-        right.addWidget(g)
-        gp = CardBox("Pré-visualização (SDR)")
-        pl = gp.body
-        self.preview = ImagePreview()
-        pl.addWidget(self.preview)
-        self.preview_info = muted_label("")
-        pl.addWidget(self.preview_info)
-        top.addLayout(right, 1)
-        lay.addLayout(top)
-        lay.addWidget(gp)
+            w.toggled.connect(lambda *_: self._files_hint())
         self.primary("Extrair quadro", lambda: self.run_built(self.build_frame))
         self.redo = QPushButton("Refazer SDR com estes ajustes")
         self.redo.setEnabled(False)
         self.redo.clicked.connect(lambda: self.run_built(self.build_sdr))
-        self.footer.addWidget(self.redo)
-        self.action_buttons.append(self.redo)
+        self.secondary(self.redo)
         self.last_hdr = ""
+        self._pv_init()
         self.remember("frame", {"by_time": self.by_time, "nolcevc": self.nolcevc, "slow": self.slow, "hdr_png": self.hdr_png, "hdr_avif": self.hdr_avif,
                                 "sdr_png": self.sdr_png, "sdr_jpg": self.sdr_jpg, "jpgq": self.jpgq, "avif_crf": self.avif_crf,
                                 "avif_chroma": self.avif_chroma, "overwrite": self.overwrite, "tm": self.tm, "white": self.white,
                                 "peak": self.peak, "exposure": self.exposure, "desat": self.desat, "sat": self.sat})
+        self._files_hint()
+        QTimer.singleShot(0, self._pv_schedule)            # entrada lembrada da última vez: já mostra a prévia
+
+    def _files_hint(self):
+        names = [n for n, w in (("HDR PNG 16 bits", self.hdr_png), ("HDR AVIF 10 bits", self.hdr_avif), ("SDR PNG", self.sdr_png), ("SDR JPG", self.sdr_jpg)) if w.isChecked()]
+        if not names:
+            self.set_hint("Marque ao menos um formato de saída.", warn=True)
+        else:
+            self.set_hint(f"Serão gerados {len(names)} arquivo{'s' if len(names) > 1 else ''}: " + " e ".join([", ".join(names[:-1]), names[-1]] if len(names) > 1 else names) + ".")
+
+    # ── prévia SDR ao vivo: o quadro é decodificado uma vez (em cache) e cada ajuste só refaz o tone mapping ──
+    PV_WIDTH = 960
+
+    def _pv_init(self):
+        import atexit
+        import shutil
+        import tempfile
+        self._pv_dir = tempfile.mkdtemp(prefix="dtv_frame_preview_")
+        atexit.register(shutil.rmtree, self._pv_dir, True)
+        self._pv_seq, self._pv_dirty, self._pv_last = 0, False, ""
+        self._pv_timer = QTimer(self)
+        self._pv_timer.setSingleShot(True)
+        self._pv_timer.setInterval(350)                    # junta as mudanças seguidas (digitar, girar o botão do campo) numa só
+        self._pv_timer.timeout.connect(self._pv_start)
+        self.fp_runner = Runner(self.win.runner.env_extra, self)       # a prévia não usa o painel de tarefas
+        self.fp_runner.resultReady.connect(lambda job, res: self._pv_result(res))
+        self.fp_runner.errorReported.connect(lambda job, msg: self._pv_error(msg))
+        self.fp_runner.jobFinished.connect(lambda *_: self._pv_finished())
+        for sig in (self.input.changed, self.time.textChanged, self.frame_no.valueChanged, self.by_time.toggled, self.slow.toggled,
+                    self.tm.currentIndexChanged, self.white.valueChanged, self.peak.valueChanged, self.exposure.valueChanged,
+                    self.desat.valueChanged, self.sat.valueChanged):
+            sig.connect(lambda *_: self._pv_schedule())
+
+    def _pv_ready(self) -> bool:
+        return bool(self.input.text()) and os.path.isfile(self.input.text())
+
+    def _pv_schedule(self):
+        if not self._pv_ready():
+            self._pv_timer.stop()
+            self._pv_dirty = False
+            self.preview.clear_image()
+            self.preview_info.setText("Escolha o arquivo de entrada para ver a prévia.")
+            return
+        self._pv_dirty = True
+        self.preview.set_loading(True, "Atualizando a prévia…")
+        self._pv_timer.start()
+
+    def _pv_args(self, out: str) -> list:
+        a = ["frame-preview", self.input.text()]
+        a += ["--time", self.time.text().strip() or "0"] if self.by_time.isChecked() else ["--frame", str(self.frame_no.value())]
+        a += ["-o", out, "--width", str(self.PV_WIDTH), "--cache-dir", self._pv_dir] + self._tone()
+        if self.slow.isChecked():
+            a.append("--slow-seek")
+        return a + self.extra("frame-preview")
+
+    def _pv_start(self, tries: int = 25):
+        if not self._pv_dirty or not self._pv_ready():
+            return
+        if self.fp_runner.busy:
+            return                                          # ao terminar, _pv_finished roda de novo com os ajustes mais recentes
+        self._pv_seq += 1
+        out = os.path.join(self._pv_dir, f"pv_{self._pv_seq}.png")
+        job = Job("Prévia do quadro", self._pv_args(out), kind="frame-preview", page=self, meta={"quiet": True, "out": out})
+        if self.fp_runner.start([job]):
+            self._pv_dirty = False
+            self.preview.set_loading(True, "Atualizando a prévia…")
+        elif tries > 0:                                     # o processo anterior ainda está encerrando
+            QTimer.singleShot(200, lambda: self._pv_start(tries - 1))
+
+    def _pv_result(self, res: dict):
+        out = next((o for o in (res.get("outputs") or []) if o.get("kind") == "frame-preview"), None)
+        if not out or self._pv_dirty:                       # já há ajustes mais novos a caminho: não troca a imagem por uma velha
+            return
+        if self.preview.set_image(out["path"]):
+            old, self._pv_last = self._pv_last, out["path"]
+            if old and old != out["path"]:
+                try:
+                    os.remove(old)
+                except OSError:
+                    pass
+            self.preview_info.setText(f"{out.get('width')}x{out.get('height')} · tone mapping {self.tm.currentText()}"
+                                      + (" · quadro em cache" if out.get("cached") else ""))
+        else:
+            self.preview.set_loading(False)
+
+    def _pv_error(self, msg: str):
+        if not self._pv_dirty:
+            self.preview.set_loading(False)
+            self.preview_info.setText("Não foi possível gerar a prévia: " + (msg or "erro desconhecido").splitlines()[0][:200])
+
+    def _pv_finished(self):
+        if self._pv_dirty:
+            QTimer.singleShot(0, self._pv_start)
+        elif self.preview._loading:
+            self.preview.set_loading(False)
 
     def update_buttons(self):
         for b in self.action_buttons:
@@ -1765,22 +1934,21 @@ class FramePage(Page):
         hdr_png = next((o["path"] for o in outs if o["kind"] == "frame-hdr" and o["path"].lower().endswith(".png")), "")
         if hdr_png:
             self.last_hdr = hdr_png
-        sdr = next((o["path"] for o in outs if o["kind"] == "frame-sdr"), "")
-        if sdr and self.preview.set_image(sdr):
-            self.preview_info.setText(os.path.basename(sdr) + " · tone mapping " + self.tm.currentText())
         self.update_buttons()
 
 
 # ═════════════════════════════ Captura DASH ═════════════════════════════
 class DashPage(Page):
     title = "Captura DASH DTV+"
-    subtitle = "Gravação de stream DASH ao vivo ou estático da DTV+"
+    subtitle = "Gravação de stream DASH ao vivo ou estático da DTV+. Streams protegidos (DRM) não são suportados."
 
     def build(self, lay):
-        g, f = self.group("Stream")
+        g, f = self.group("Stream", 150)
         self.url = QLineEdit()
         self.url.setPlaceholderText("https://…/manifest.mpd")
         self.url.setClearButtonEnabled(True)
+        out_card, fo = self.group("Saída", 150)
+        sub_card, fs = self.group("Legenda", 150)
         self.save_dir = FileEdit("dir", placeholder="Pasta onde o MP4 será salvo", key="dash_out")
         movies = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.MoviesLocation)
         self.save_dir.setText(movies or str(Path.home()))
@@ -1790,38 +1958,42 @@ class DashPage(Page):
         self.limit.setDisplayFormat("HH:mm:ss")
         self.limit.setTime(QTime(0, 0, 0))
         self.limit.setSpecialValueText("Sem limite (até parar)")
-        f.addRow("URL do manifesto (MPD)", self.url)
-        f.addRow("Pasta de saída", self.save_dir)
-        f.addRow("Nome do arquivo", self.save_name)
-        f.addRow("Duração máxima", self.limit)
-        self.overwrite = QCheckBox("Substituir arquivo existente")
-        f.addRow("", self.overwrite)
-        self.subs = QCheckBox("Gravar a legenda do stream no MP4 (quando houver)")
-        self.subs.setToolTip("Grava a primeira faixa de legenda do manifesto (TTML/stpp), alinhada ao vídeo. A escolha fica salva para as próximas capturas.")
         self.verify_btn = QPushButton("Verificar o stream")
         self.verify_btn.setToolTip("Lê o manifesto e mostra o que o stream traz, inclusive se há legenda. Não baixa nenhuma mídia.")
-        f.addRow("Legenda", left(self.subs, self.verify_btn))
+        f.addRow("URL do manifesto (MPD)", self.url_row(self.url, self.verify_btn))
+        self.adb_btn = QPushButton("")
+        self.adb_btn.setVisible(False)
+        self.adb_btn.clicked.connect(self._use_adb)
+        f.addRow("", left(self.adb_btn))
+        fo.addRow("Pasta de saída", self.save_dir)
+        fo.addRow("Nome do arquivo", self.save_name)
+        fo.addRow("Duração máxima", self.limit)
+        self.overwrite = QCheckBox("Substituir arquivo existente")
+        fo.addRow("", self.overwrite)
+        self.subs = QCheckBox("Gravar a legenda do stream no MP4 (quando houver)")
+        self.subs.setToolTip("Grava a primeira faixa de legenda do manifesto (TTML/stpp), alinhada ao vídeo. A escolha fica salva para as próximas capturas.")
+        fs.addRow("", self.subs)
         self.sub_fmt = QComboBox()
         self.sub_fmt.addItem("tx3g (compatível: players, TVs, servidores de mídia)", "tx3g")
         self.sub_fmt.addItem("stpp (TTML original: só players DASH)", "stpp")
         self.sub_fmt.addItem("Ambos", "both")
         self.sub_fmt.setToolTip("O TTML (stpp) dentro do MP4 quase nenhum player lê. O tx3g (mov_text) é lido pelo ffmpeg, VLC, mpv, QuickTime, a maioria das TVs e Plex/Jellyfin/Emby; perde só posição e cor.")
         self.sub_srt = QCheckBox("Salvar também um arquivo .srt ao lado do vídeo")
-        f.addRow("Formato da legenda", self.sub_fmt)
-        f.addRow("", self.sub_srt)
+        fs.addRow("Formato da legenda", self.sub_fmt)
+        fs.addRow("", self.sub_srt)
         self.sub_status = muted_label("")
         self.sub_status.setWordWrap(True)
-        f.addRow("", self.sub_status)
-        lay.addWidget(g)
-        self.stream_card = g
-        lay.addWidget(muted_label("Streams protegidos (DRM) não são suportados."))
+        fs.addRow("", self.sub_status)
+        for c in (g, out_card, sub_card):
+            lay.addWidget(c)
+        self.stream_cards = (g, out_card, sub_card)
         self.live = DashLiveCard()
         self.live.stopRequested.connect(lambda: self.win.runner.stop(False))
         lay.addWidget(self.live)
 
         adv = Collapsible("Avançado: rede, cabeçalhos e limpeza")
         self.adv_box = adv
-        f2 = QFormLayout()
+        f2 = QFormLayout(label_w=200)
         self.threads = self.spin(1, 64, 8)
         self.take = self.spin(0, 100, 1, special="Desde o início da janela")
         self.wait = self.spin(0.05, 30, 0.4, 0.05, 2, suffix=" s")
@@ -1849,7 +2021,12 @@ class DashPage(Page):
         self.headers = ItemList("text", placeholder="Nome: valor", rows=3)
         adv.content.addWidget(self.headers)
         lay.addWidget(adv)
-        self.primary("Iniciar captura", lambda: self.run_built(self.build_jobs))
+        self.start_btn = self.primary("Iniciar captura", lambda: self.run_built(self.build_jobs))
+        self.url.textChanged.connect(lambda *_: self.update_buttons())
+        for w in (self.threads, self.wait, self.loglevel):
+            (w.currentTextChanged if isinstance(w, QComboBox) else w.valueChanged).connect(lambda *_: self._adv_summary())
+        self._adv_summary()
+        self.update_buttons()
         self.remember("dash", {"subs": self.subs, "sub_fmt": self.sub_fmt, "sub_srt": self.sub_srt})                       # a escolha de gravar ou não a legenda é lembrada
         self.info_runner = Runner(self.win.runner.env_extra, self)        # a verificação não usa o painel de tarefas
         self.info_runner.resultReady.connect(lambda job, res: self._info_result(res))
@@ -1857,6 +2034,44 @@ class DashPage(Page):
         self.info_runner.jobFinished.connect(lambda *_: self.verify_btn.setEnabled(not self._busy))
         self.verify_btn.clicked.connect(self.verify_stream)
         self.url.textChanged.connect(lambda *_: self.sub_status.setText(""))
+
+    @staticmethod
+    def url_row(edit, btn):
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(12)
+        h.addWidget(edit, 1)
+        h.addWidget(btn)
+        return row
+
+    def _adv_summary(self):
+        self.adv_box.set_summary(f"{self.threads.value()} downloads · manifesto a cada {self.wait.value():.2f} s · log {self.loglevel.currentText()}".replace(".", ","))
+
+    def update_buttons(self):
+        ok = bool(self.url.text().strip())
+        for b in self.action_buttons:
+            b.setEnabled(not self._busy and ok)
+        if not self._busy:
+            self.set_hint("" if ok else "Cole a URL do manifesto (.mpd) para começar.", warn=not ok)
+
+    def refresh_adb(self):
+        """Atalho para o endereço descoberto na página ADB (só existe na versão a partir do código-fonte)."""
+        ap = self.win.pages.get("adb")
+        u = ap.state.get("local_url", "") if ap is not None else ""
+        self.adb_btn.setVisible(bool(u))
+        if u:
+            self.adb_btn.setText(f"Usar o endereço do ADB · {u}")
+            self.adb_btn.setToolTip(u)
+
+    def _use_adb(self):
+        u = self.win.pages["adb"].state.get("local_url", "")
+        if u:
+            self.url.setText(u)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.refresh_adb()
 
     def _remote_args(self) -> list:
         a = []
@@ -1907,7 +2122,8 @@ class DashPage(Page):
     def set_busy(self, busy: bool):
         # a página não se desabilita inteira: o cartão de captura (e o botão Parar) precisam continuar ativos
         self._busy = busy
-        self.stream_card.setEnabled(not busy)
+        for c in self.stream_cards:
+            c.setEnabled(not busy)
         self.adv_box.setEnabled(not busy)
         self.update_buttons()
 
@@ -2086,8 +2302,7 @@ class ToolsPage(Page):
         self.save_btn = self.primary("Salvar e verificar", self.save_and_check)
         self.check_btn = QPushButton("Só verificar")
         self.check_btn.clicked.connect(self.check)
-        self.footer.addWidget(self.check_btn)
-        self.action_buttons.append(self.check_btn)
+        self.secondary(self.check_btn)
 
     def _ask_fetch(self, key: str):
         src = ((self.win.core_info or {}).get("tools", {}).get(key) or {}).get("source") or {}
@@ -2201,13 +2416,14 @@ class StepRow(QWidget):
     def __init__(self, n: int, title: str, parent=None):
         super().__init__(parent)
         lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setContentsMargins(0, 3, 0, 3)
         self.icon = StatusIcon(20)
         lay.addWidget(self.icon, 0, Qt.AlignmentFlag.AlignTop)
         col = QVBoxLayout()
         col.setSpacing(1)
         head = QHBoxLayout()
-        self.title = QLabel(f"<b>{n}. {title}</b>")
+        self.title = QLabel(title)
+        set_px(self.title, 14)
         self.tag = QLabel("")
         head.addWidget(self.title)
         head.addWidget(self.tag)
@@ -2249,36 +2465,48 @@ class AdbPage(Page):
         self.runner.jobFinished.connect(lambda job, code, ok: self._finished(ok))
         QApplication.instance().aboutToQuit.connect(lambda: self.runner.stop(force=True))
 
+        # linha de cima: Conexão | Estado da conexão (dois cartões do mesmo tamanho)
         g, f = self.group("Conexão")
         self.device = QLineEdit()
         self.device.setPlaceholderText("IP do aparelho (192.168.0.20 ou 192.168.0.20:5555) ou o serial de um aparelho USB")
         self.device.setClearButtonEnabled(True)
-        self.adb_path = FileEdit("open", placeholder="Detectar automaticamente (PATH, SDK Android ou ./platform-tools)", key="adb_bin")
         f.addRow("Aparelho", self.device)
-        f.addRow("Programa adb", self.adb_path)
+        self.api_port = self.spin(1, 65535, 44642)
+        self.api_port.setFixedWidth(120)
+        self.out_port = self.spin(0, 65535, 0, special="Igual")
+        self.out_port.setFixedWidth(120)
+        for label, spin, hint in (("Porta de conexão", self.api_port, "API do player, no aparelho"),
+                                  ("Porta de saída", self.out_port, "neste computador (Igual = a do aparelho)")):
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            row.addWidget(spin)
+            hl = QLabel(hint)
+            set_px(hl, 12)
+            tone(hl, 0.63)
+            row.addWidget(hl, 1)
+            f.addRow(label, row)
         self.poll = QCheckBox("Acompanhar o endereço (troca de canal ou falha de sinal)")
         self.poll.setChecked(True)
         self.notify = QCheckBox("Avisar com uma notificação quando o endereço mudar")
         self.notify.setChecked(True)
-        f.addRow("", self.poll)
-        f.addRow("", self.notify)
-        lay.addWidget(g)
+        g.body.addWidget(self.poll)
+        g.body.addWidget(self.notify)
         self.conn_card = g
 
-        steps = CardBox("Passo a passo")
+        steps = CardBox("Estado da conexão")
+        steps.body.setSpacing(4)
         self.rows = [StepRow(i + 1, t) for i, t in enumerate(self.STEPS)]
         for r in self.rows:
             steps.body.addWidget(r)
-        lay.addWidget(steps)
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        top.addWidget(g, 1)
+        top.addWidget(steps, 1)
+        lay.addLayout(top)
 
+        # o endereço é o resultado da página: cartão com a borda e o fundo na cor de destaque
         ga = CardBox("Endereço do streaming")
-        lay.addWidget(ga)
-        gp, fp = self.group("Porta local do streaming")
-        self.media_port = self.spin(0, 65535, 0, special="Automática (mesma do aparelho)")
-        self.media_port.setToolTip("Fixa a porta local no PC (ex.: 9000) para manter o mesmo endereço mesmo se a porta interna do aparelho mudar.")
-        fp.addRow("Porta neste computador", self.media_port)
-        lay.addWidget(gp)
-        self.port_card = gp
+        ga.set_accent(True)
         self.dev_url = QLineEdit()
         self.dev_url.setReadOnly(True)
         self.dev_url.setPlaceholderText("Ainda não descoberto")
@@ -2287,15 +2515,12 @@ class AdbPage(Page):
         self.loc_url.setPlaceholderText("Disponível depois do redirecionamento")
         fa = ga.form()
         fa.addRow("No aparelho", self.dev_url)
-        fa.addRow("Neste computador", self.loc_url)
-        br = QHBoxLayout()
-        self.copy_btn = QPushButton("Copiar endereço local")
-        self.capture_btn = QPushButton("Capturar este DASH →")
-        self.capture_btn.setToolTip("Abre a Captura DASH com o endereço local já preenchido")
-        br.addWidget(self.copy_btn)
-        br.addWidget(self.capture_btn)
-        br.addStretch(1)
-        ga.body.addLayout(br)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(self.loc_url, 1)
+        self.copy_inline = QPushButton("Copiar")
+        row.addWidget(self.copy_inline)
+        fa.addRow("Neste computador", row)
         self.player_info = muted_label("")
         self.player_info.setWordWrap(True)
         self.hist = muted_label("")
@@ -2312,32 +2537,54 @@ class AdbPage(Page):
         self.ports_card.setVisible(False)
         lay.addWidget(self.ports_card)
 
-        adv = Collapsible("Avançado: portas, intervalo e varredura")
+        self.adv = Collapsible("Avançado: portas, intervalo e varredura")
         f2 = QFormLayout()
-        self.api_port = self.spin(1, 65535, 44642)
         self.player_id = QLineEdit("1")
-        self.player_id.setMaximumWidth(200)
+        self.player_id.setFixedWidth(120)
         self.interval = self.spin(1, 300, 5, suffix=" s")
+        self.interval.setFixedWidth(120)
+        self.adb_path = FileEdit("open", placeholder="Detectar automaticamente (PATH, SDK Android ou ./platform-tools)", key="adb_bin")
         self.scan = QCheckBox("Listar e testar as outras portas abertas do aparelho (pode acionar serviços desconhecidos)")
         self.keep = QCheckBox("Manter os redirecionamentos ao parar")
-        f2.addRow("Porta da API do player", self.api_port)
         f2.addRow("Player", self.player_id)
         f2.addRow("Verificar a cada", self.interval)
-        f2.addRow("", self.scan)
-        f2.addRow("", self.keep)
-        adv.content.addLayout(f2)
-        lay.addWidget(adv)
+        f2.addRow("Programa adb", self.adb_path)
+        self.adv.content.addLayout(f2)
+        self.adv.content.addWidget(self.scan)
+        self.adv.content.addWidget(self.keep)
+        lay.addWidget(self.adv)
+        for w in (self.player_id, self.interval, self.adb_path.edit):
+            (w.textChanged if isinstance(w, QLineEdit) else w.valueChanged).connect(lambda *_: self._adv_summary())
+        self._adv_summary()
         self.remember("adb", {"device": self.device, "adb_path": self.adb_path.edit, "poll": self.poll, "notify": self.notify, "api_port": self.api_port,
-                              "media_port": self.media_port, "player_id": self.player_id, "interval": self.interval, "scan": self.scan, "keep": self.keep})
+                              "out_port": self.out_port, "player_id": self.player_id, "interval": self.interval, "scan": self.scan, "keep": self.keep})
 
+        # barra de comandos: parado → "Iniciar"; acompanhando → Parar · Copiar endereço local · Capturar este DASH →
+        self.capture_btn = AccentButton("Capturar este DASH →")
+        self.capture_btn.setToolTip("Abre a Captura DASH com o endereço local já preenchido")
+        self.copy_btn = QPushButton("Copiar endereço local")
         self.start_btn = self.primary("Iniciar", self.toggle)
+        self.bar.set_primary(self.capture_btn)
+        self.secondary(self.copy_btn)
+        self.capture_btn.setVisible(False)
+        self.copy_btn.setVisible(False)
+        self.stop_btn.clicked.disconnect()
+        self.stop_btn.clicked.connect(self.toggle)
         self.copy_btn.clicked.connect(self.copy_local)
+        self.copy_inline.clicked.connect(self.copy_local)
         self.capture_btn.clicked.connect(self.to_capture)
         self._reset()
+
+    def _adv_summary(self):
+        adb = "adb automático" if not self.adb_path.text().strip() else "adb escolhido"
+        self.adv.set_summary(f"Player {self.player_id.text().strip() or '1'} · a cada {self.interval.value()} s · {adb}")
 
     # a página tem processo próprio: o estado "ocupado" do painel principal não a bloqueia
     def set_busy(self, busy: bool):
         pass
+
+    def set_running(self, on: bool, label: str = ""):
+        pass                                  # o botão Parar desta página é só do acompanhamento do ADB
 
     def update_buttons(self):
         pass
@@ -2348,11 +2595,13 @@ class AdbPage(Page):
         self.rows[0].set(StatusIcon.PENDING, "Informe o aparelho e clique em Iniciar.")
         self.capture_btn.setEnabled(False)
         self.copy_btn.setEnabled(False)
+        self.copy_inline.setEnabled(False)
+        self.set_hint("Informe o aparelho e clique em Iniciar.")
 
     def toggle(self):
         if self.running:
             self._user_stop = True
-            self.start_btn.setEnabled(False)
+            self.stop_btn.setEnabled(False)
             self.runner.stop(False)
             return
         dev = self.device.text().strip()
@@ -2366,9 +2615,9 @@ class AdbPage(Page):
         self._clear()
         self.rows[0].set(StatusIcon.RUNNING, "Procurando o adb…")
         a = ["adb-access", dev, "--api-port", str(self.api_port.value()), "--player-id", self.player_id.text().strip() or "1",
-          "--interval", str(self.interval.value())]
-        if self.media_port.value():
-            a += ["--media-port", str(self.media_port.value())]
+             "--interval", str(self.interval.value())]
+        if self.out_port.value():
+            a += ["--local-port", str(self.out_port.value())]
         if self.poll.isChecked():
             a.append("--watch")
         if self.adb_path.text().strip():
@@ -2385,15 +2634,27 @@ class AdbPage(Page):
 
     def _set_running(self, on: bool):
         self.running = on
-        self.start_btn.setText("Parar" if on else "Iniciar")
+        self.start_btn.setVisible(not on)
+        self.capture_btn.setVisible(on)
+        self.copy_btn.setVisible(on)
+        self.stop_btn.setVisible(on)
+        self.stop_btn.setText("Parar")
+        self.stop_btn.setEnabled(True)
         self.start_btn.setEnabled(True)
         self.conn_card.setEnabled(not on)
-        self.port_card.setEnabled(not on)
+        if on:
+            self._hint_running()
+
+    def _hint_running(self):
+        loc = self.state.get("local_url", "")
+        if loc:
+            self.set_hint(f"Acompanhando a cada {self.interval.value()} s · porta {self.state.get('local_port') or self.state.get('media_port')} redirecionada")
+        else:
+            self.set_hint("Aguardando o endereço: coloque um canal para tocar no aparelho.", warn=True)
 
     def _clear(self):
         """Volta o painel ao estado inicial: passos, endereços, histórico, varredura e mensagem."""
         self.show_error("")
-        self.msg.setText("")
         self.state, self.history = {}, []
         for w in (self.hist, self.player_info, self.ports_lb):
             w.setText("")
@@ -2460,6 +2721,9 @@ class AdbPage(Page):
                 R[4].set(S.DONE, f"{local}" + (f" — manifesto {man}" if man else ""))
         self.capture_btn.setEnabled(bool(d.get("local_url")))
         self.copy_btn.setEnabled(bool(d.get("local_url")))
+        self.copy_inline.setEnabled(bool(d.get("local_url")))
+        if self.running:
+            self._hint_running()
         local = d.get("local_url", "")
         if local and (not self.history or self.history[-1][1] != local):
             self.history.append((time.strftime("%H:%M:%S"), local))
@@ -2488,8 +2752,7 @@ class AdbPage(Page):
         u = self.state.get("local_url", "")
         if u:
             QGuiApplication.clipboard().setText(u)
-            self.show_error("")
-            self.msg.setText("Endereço copiado.")
+            self.set_hint("Endereço copiado.")
 
     def to_capture(self):
         u = self.state.get("local_url", "")
@@ -2500,12 +2763,36 @@ class AdbPage(Page):
 
 
 class NavDelegate(QStyledItemDelegate):
-    """Item de navegação 100% nativo (inclusive o destaque do item atual); só define a altura de linha do Fluent (40 px; seções 32 px)."""
+    """Item de navegação nativo (o destaque do item atual é do estilo); altura de 40 px (seções: 32 px), texto de 14 px e, no item atual,
+    a barrinha de 3 × 16 px na cor de destaque, como no mockup. O ponto de estado (Configurações) vem do papel DOT_ROLE."""
+    DOT_ROLE = Qt.ItemDataRole.UserRole + 7
 
     def sizeHint(self, opt, idx):
         sh = super().sizeHint(opt, idx)
         sh.setHeight(max(sh.height(), 40 if idx.flags() & Qt.ItemFlag.ItemIsSelectable else 32))
         return sh
+
+    def paint(self, p, opt, idx):
+        super().paint(p, opt, idx)
+        if not (idx.flags() & Qt.ItemFlag.ItemIsSelectable):
+            return
+        if opt.state & QStyle.StateFlag.State_Selected:
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(accent_of(QApplication.palette()))
+            r = opt.rect
+            p.drawRoundedRect(QRectF(r.left() + 2, r.center().y() - 8 + 0.5, 3, 16), 1.5, 1.5)
+            p.restore()
+        dot = idx.data(self.DOT_ROLE)
+        if dot:
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(dot))
+            r = opt.rect
+            p.drawEllipse(QRectF(r.right() - 22, r.center().y() - 4, 8, 8))
+            p.restore()
 
 
 class _UpdateSink:
@@ -2551,20 +2838,25 @@ class MainWindow(QMainWindow):
         self.nav = QListWidget()
         self.nav.setFrameShape(QFrame.Shape.NoFrame)
         self.nav.viewport().setAutoFillBackground(False)     # o menu usa o mesmo fundo da janela (e, com Mica, o do sistema)
-        self.nav.setFixedWidth(212)
         self.nav.setSpacing(1)
         self.nav.setItemDelegate(NavDelegate(self.nav))
-        f = self.nav.font()
-        f.setPointSizeF(f.pointSizeF() * 1.05)
-        self.nav.setFont(f)
+        set_px(self.nav, 14)
+        self.nav_bottom = QListWidget()                 # “Configurações” fica fixa no pé do menu
+        self.nav_bottom.setFrameShape(QFrame.Shape.NoFrame)
+        self.nav_bottom.viewport().setAutoFillBackground(False)
+        self.nav_bottom.setSpacing(1)
+        self.nav_bottom.setItemDelegate(NavDelegate(self.nav_bottom))
+        set_px(self.nav_bottom, 14)
+        self.nav_bottom.setFixedHeight(52)
         self._nav_page: dict = {}
+        self._nav_bottom_page: dict = {}
 
         def section(text):
-            it = QListWidgetItem(text.upper())
+            it = QListWidgetItem(text)
             it.setFlags(Qt.ItemFlag.NoItemFlags)
             ff = it.font()
-            ff.setPointSizeF(max(ff.pointSizeF() * 0.78, 7))
-            ff.setBold(True)
+            ff.setPixelSize(12)                        # cabeçalho de seção: 12 px seminegrito, cinza
+            ff.setWeight(QFont.Weight.DemiBold)
             it.setFont(ff)
             it.setForeground(mix(self.palette().color(QPalette.ColorRole.WindowText), self.palette().color(QPalette.ColorRole.Window), 0.55))
             self.nav.addItem(it)
@@ -2577,9 +2869,10 @@ class MainWindow(QMainWindow):
             self.pages[key] = page
             idx = self.stack.addWidget(page)
             it = QListWidgetItem(cls.title)
-            self.nav.addItem(it)
+            lst, table = (self.nav_bottom, self._nav_bottom_page) if key == "tools" else (self.nav, self._nav_page)
+            lst.addItem(it)
             self._nav_icons[key] = it
-            self._nav_page[self.nav.row(it)] = idx
+            table[lst.row(it)] = idx
 
         section("Origem")
         add("adb", AdbPage)
@@ -2591,11 +2884,12 @@ class MainWindow(QMainWindow):
         add("transcode", TranscodePage)
         section("Áudio")
         add("audio", AudioPage)
-        section("Sistema")
         add("tools", ToolsPage)
         self._paint_nav_icons()
         QGuiApplication.styleHints().colorSchemeChanged.connect(lambda *_: QTimer.singleShot(0, self._theme_changed))
-        self.nav.currentRowChanged.connect(lambda r: self.stack.setCurrentIndex(self._nav_page[r]) if r in self._nav_page else None)
+        self.stack.currentChanged.connect(lambda *_: QTimer.singleShot(0, self._place_drawer))
+        self.nav.currentRowChanged.connect(self._nav_main_changed)
+        self.nav_bottom.currentRowChanged.connect(self._nav_bottom_changed)
 
         self.banner = QFrame()
         self.banner.setFrameShape(QFrame.Shape.StyledPanel)
@@ -2609,19 +2903,36 @@ class MainWindow(QMainWindow):
         bl.addWidget(bb)
         self.banner.setVisible(False)
 
-        center = QWidget()
+        center = ContentFrame()
         rl = QVBoxLayout(center)
-        rl.setContentsMargins(0, 0, 0, 0)
+        rl.setContentsMargins(1, 1, 0, 0)
         rl.setSpacing(0)
         rl.addWidget(self.banner)
         rl.addWidget(self.stack, 1)
+        self.center = center
+        side = QWidget()                              # menu lateral de 240 px
+        side.setFixedWidth(240)
+        sl = QVBoxLayout(side)
+        sl.setContentsMargins(4, 8, 4, 8)
+        sl.setSpacing(0)
+        sl.addWidget(self.nav, 1)
+        sl.addWidget(self.nav_bottom)
         central = QWidget()
         cl = QHBoxLayout(central)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(0)
-        cl.addWidget(self.nav)
+        cl.addWidget(side)
         cl.addWidget(center, 1)
-        cl.addWidget(self.panel)                     # sem linha: o painel é uma camada translúcida um pouco diferente do fundo
+        # Atividade: gaveta à direita, recolhida; abre sobre o conteúdo quando um processo roda
+        self.panel.setParent(center)
+        self.panel.hide()
+        self._drawer_open = False
+        self._drawer_anim = QPropertyAnimation(self.panel, b"pos", self)
+        self._drawer_anim.setDuration(160)
+        self._drawer_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._drawer_anim.finished.connect(self._drawer_done)
+        self.panel.closeRequested.connect(lambda: self.set_activity(False))
+        center.installEventFilter(self)
         self.central = central
         self.setCentralWidget(central)
         self._mica = mica_supported() and self.settings.value("ui/mica", True, bool)
@@ -2637,6 +2948,74 @@ class MainWindow(QMainWindow):
             self.restoreGeometry(st.value("ui/geometry"))
         self.nav.setCurrentRow(next(r for r in self._nav_page))
         QTimer.singleShot(0, self.startup_check)
+
+    # ── menu lateral ──
+    def _nav_main_changed(self, r):
+        if r in self._nav_page:
+            self.stack.setCurrentIndex(self._nav_page[r])
+            self.nav_bottom.blockSignals(True)
+            self.nav_bottom.clearSelection()
+            self.nav_bottom.setCurrentRow(-1)
+            self.nav_bottom.blockSignals(False)
+
+    def _nav_bottom_changed(self, r):
+        if r in self._nav_bottom_page:
+            self.stack.setCurrentIndex(self._nav_bottom_page[r])
+            self.nav.blockSignals(True)
+            self.nav.clearSelection()
+            self.nav.setCurrentRow(-1)
+            self.nav.blockSignals(False)
+
+    # ── gaveta de Atividade ──
+    def eventFilter(self, o, e):
+        if o is getattr(self, "center", None) and e.type() == e.Type.Resize:
+            self._place_drawer()
+        return super().eventFilter(o, e)
+
+    def _drawer_rect(self):
+        pg = self.stack.currentWidget()
+        bar = pg.bar.height() if pg is not None and hasattr(pg, "bar") else 0
+        return self.center.width() - self.panel.width(), max(self.center.height() - bar, 200)      # a gaveta termina acima da barra de comandos (Parar/principal ficam à vista)
+
+    def _place_drawer(self):
+        if self._drawer_anim.state() == QPropertyAnimation.State.Running:
+            return
+        x, h = self._drawer_rect()
+        self.panel.setFixedHeight(h)
+        self.panel.move(x if self._drawer_open else self.center.width(), 0)
+
+    def set_activity(self, on: bool, animate: bool = True):
+        if on == self._drawer_open and (self.panel.isVisible() == on):
+            return
+        self._drawer_open = on
+        x, h = self._drawer_rect()
+        self.panel.setFixedHeight(h)
+        self._drawer_anim.stop()
+        if on:
+            self.panel.move(self.center.width(), 0)
+            self.panel.show()
+            self.panel.raise_()
+        a, b = self.panel.pos().x(), (x if on else self.center.width())
+        if animate and self.isVisible():
+            self._drawer_anim.setStartValue(self.panel.pos())
+            self._drawer_anim.setEndValue(type(self.panel.pos())(b, 0))
+            self._drawer_anim.start()
+        else:
+            self.panel.move(b, 0)
+            self._drawer_done()
+
+    def _drawer_done(self):
+        if not self._drawer_open:
+            self.panel.hide()
+        for pg in self.pages.values():
+            pg.bar.activity.setText("Ocultar atividade" if self._drawer_open else "Atividade")
+
+    def toggle_activity(self):
+        self.set_activity(not self._drawer_open)
+
+    def _show_activity_buttons(self, on: bool = True):
+        for pg in self.pages.values():
+            pg.bar.activity.setVisible(on)
 
     # ── menus / tema ──
     def _menus(self):
@@ -2755,8 +3134,11 @@ class MainWindow(QMainWindow):
 
     def nav_to(self, key: str):
         idx = self.stack.indexOf(self.pages[key])
-        row = next(r for r, i in self._nav_page.items() if i == idx)
-        self.nav.setCurrentRow(row)
+        row = next((r for r, i in self._nav_page.items() if i == idx), None)
+        if row is not None:
+            self.nav.setCurrentRow(row)
+        else:
+            self.nav_bottom.setCurrentRow(next(r for r, i in self._nav_bottom_page.items() if i == idx))
 
     # ── execução ──
     def _describe_core(self) -> dict | None:
@@ -2820,6 +3202,7 @@ class MainWindow(QMainWindow):
         r, p = self.runner, self.panel
         r.queueStarted.connect(self._queue_started)
         r.jobStarted.connect(p.begin_job)
+        r.jobStarted.connect(self._job_started)
         r.stepChanged.connect(lambda job, i, s, d: p.set_step(i, s, d))
         r.began.connect(lambda job, steps: p.set_plan(steps))
         r.progressChanged.connect(lambda job, pct, d, stage, frac: p.set_progress(pct, d, stage, frac))
@@ -2840,6 +3223,14 @@ class MainWindow(QMainWindow):
             rn.errorReported.connect(lambda job, msg: job.page.handle_error(job, msg))
         self.pv_runner.jobFinished.connect(lambda *_: self.pages["cut"].pv_finished())
         self.pl_runner.jobFinished.connect(lambda *_: self.pages["cut"].pl_finished())
+
+    def _job_started(self, index, total, job):
+        if self._quiet(job):
+            return
+        self._show_activity_buttons(True)
+        self.set_activity(True)
+        for pg in self.pages.values():
+            pg.set_running(pg is job.page, job.stop_label)
 
     def _quiet(self, job) -> bool:
         return bool(job.meta.get("quiet"))
@@ -2885,6 +3276,7 @@ class MainWindow(QMainWindow):
         self.panel.end_queue(all_ok, stopped)
         for pg in self.pages.values():
             pg.set_busy(False)
+            pg.set_running(False)
         job = self.runner.current_job()
         quiet = job is not None and self._quiet(job)
         if (not quiet) or not all_ok:
@@ -2978,6 +3370,7 @@ class MainWindow(QMainWindow):
         self.bg_runner.stop(force=True)
         self.pv_runner.stop(force=True)
         self.pl_runner.stop(force=True)
+        self.pages["frame"].fp_runner.stop(force=True)
         self.settings.setValue("ui/geometry", self.saveGeometry())
         super().closeEvent(e)
 

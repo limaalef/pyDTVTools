@@ -201,7 +201,7 @@ else: sys.exit(1)
     cur["m"] = u1
     w = G.MainWindow(); w.show(); wait(300); done(w)
     ap = w.pages["adb"]
-    check("adb: página fica em Origem, acima da Captura DASH", [w.nav.item(i).text() for i in range(w.nav.count())][:4] == ["ORIGEM", "Acesso via ADB", "Captura DASH DTV+", "EDIÇÃO"])
+    check("adb: página fica em Origem, acima da Captura DASH", [w.nav.item(i).text() for i in range(w.nav.count())][:4] == ["Origem", "Acesso via ADB", "Captura DASH DTV+", "Edição"])
     check("adb: o recurso está dentro do dtv_gui.py (sem módulo separado)", not os.path.exists(os.path.join(os.path.dirname(G.__file__), "dtv_gui_adb.py")))
     ap.api_port.setValue(sa.server_address[1]); ap.interval.setValue(1); ap.adb_path.edit.setText(os.path.join(tmp, "nao_existe_adb")); ap.device.setText("192.168.0.20")
     ap.start_btn.click(); until(lambda: not ap.running, 15000); wait(400)
@@ -213,7 +213,7 @@ else: sys.exit(1)
     open(os.path.join(adbdir, "state"), "w").write("unauthorized\n")
     ap.start_btn.click(); until(lambda: "aparelho" in ap.rows[1].tag.text(), 15000)
     check("adb: aparelho não autorizado pede ação no aparelho", "Permitir" in ap.rows[1].detail.text() and "aparelho" in ap.rows[1].tag.text())
-    ap.start_btn.click(); until(lambda: not ap.running, 20000); wait(400)
+    ap.stop_btn.click(); until(lambda: not ap.running, 20000); wait(400)
     open(os.path.join(adbdir, "state"), "w").write("device\n")
     notes = []; w.notifier.notify = lambda *a: notes.append(a) or True
     ap.start_btn.click(); until(lambda: ap.loc_url.text() != "" and "manifesto" in ap.rows[4].detail.text(), 20000)
@@ -227,8 +227,8 @@ else: sys.exit(1)
     cur["m"] = ""
     until(lambda: ap.rows[3].tag.text() != "", 20000)
     check("adb: player sem mídia pede um canal no aparelho", "canal" in ap.rows[3].detail.text())
-    ap.start_btn.click(); until(lambda: not ap.running, 20000)
-    check("adb: parar encerra e remove os redirecionamentos", ap.start_btn.text() == "Iniciar" and os.path.exists(os.path.join(adbdir, "removed")))
+    ap.stop_btn.click(); until(lambda: not ap.running, 20000)
+    check("adb: parar encerra e remove os redirecionamentos", not ap.start_btn.isHidden() and ap.stop_btn.isHidden() and os.path.exists(os.path.join(adbdir, "removed")))
     check("adb: parar limpa o painel (passos, endereços, histórico)", all(r.state == G.StatusIcon.PENDING for r in ap.rows) and ap.loc_url.text() == "" and ap.dev_url.text() == "" and ap.hist.text() == "" and not ap.history and not ap.capture_btn.isEnabled())
     w.close()
     for sv in (sm, sa): threading.Thread(target=sv.shutdown, daemon=True).start()
@@ -553,12 +553,12 @@ check("dash: legendas marcadas como não gravadas", all("não é gravada" in r.s
 check("dash: linha da trilha mostra estado, velocidade e segmentos", "Mbps" in pg.live._rows["vvc_base"].stat.text() and "seg" in pg.live._rows["vvc_base"].stat.text())
 check("dash: totais ao vivo", "Mbps" in pg.live.t_rate.value.text() and pg.live.t_rec.value.text() != "—")
 check("dash: gráfico recebe amostras", all(len(d) >= 1 for d in pg.live.graph.series.values()) and len(pg.live.graph.series) == 3)
-check("dash: formulário travado, botão Parar ativo", not pg.stream_card.isEnabled() and pg.live.stop_btn.isEnabled() and pg.live.stop_btn.text() == "Parar e empacotar")
+check("dash: formulário travado, botão Parar ativo", not pg.stream_cards[0].isEnabled() and pg.live.stop_btn.isEnabled() and pg.live.stop_btn.text() == "Parar e empacotar")
 check("dash: painel com botão 'Forçar parada' e indicador simples", w.panel.stop_btn.text() == "Forçar parada" and w.panel.stop_btn.isEnabled()
       and w.panel.state_lb.text() == "Gravando ao vivo")
 pg.live.stop_btn.click(); until(lambda: not w.runner.busy); wait(300)
 check("dash: parar encerra e o cartão mostra INTERROMPIDA sem botão", pg.live.badge._text == "Interrompida" and not pg.live.stop_btn.isVisible())
-check("dash: formulário liberado depois de parar", pg.stream_card.isEnabled())
+check("dash: formulário liberado depois de parar", pg.stream_cards[0].isEnabled())
 w.runner.env_extra["FAKE_HOLD"] = ""; os.environ.pop("FAKE_HOLD", None)
 pg.run_built(pg.build_jobs)
 until(lambda: not w.runner.busy, 60000); wait(300)
@@ -592,6 +592,48 @@ check("formulários: texto ao lado do campo centralizado (%d linhas)" % rows, ro
 if bad:
     print("DEBUG", bad[:6])
 w.close()
+# --- 1j. Prévia SDR ao vivo da captura de frame (core de verdade, vídeo HDR10 sintético)
+import shutil as _sh, subprocess as _sp
+if _sh.which("ffmpeg"):
+    _hdr = os.path.join(tmp, "hdr.mp4")
+    _r = _sp.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=2", "-c:v", "libx265", "-pix_fmt", "yuv420p10le",
+                  "-x265-params", "hdr10=1:repeat-headers=1:colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:"
+                  "master-display=G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,50):max-cll=1000,300", _hdr], capture_output=True)
+    if _r.returncode == 0:
+        R.program_and_prefix = REAL
+        G.config_path().unlink(missing_ok=True)                                              # caminhos falsos de programas deixados pelos testes acima
+        wf = G.MainWindow(); wf.show(); wait(300)
+        fp = wf.pages["frame"]
+        wf.nav_to("frame"); wait(200)
+        check("prévia: sem entrada não mostra imagem", fp.preview._img is None and "arquivo de entrada" in fp.preview_info.text())
+        _pv_msgs = []
+        fp.fp_runner.errorReported.connect(lambda j, m: _pv_msgs.append(m))
+        fp.input.setText(_hdr)
+        try:
+            until(lambda: fp.preview._img is not None and not fp.preview._loading, 15000)
+        except AssertionError:
+            print('DEBUG prévia:', _pv_msgs, fp.preview_info.text(), fp._pv_dirty, fp.fp_runner.busy, fp._pv_args('x'))
+            raise
+        check("prévia: aparece sozinha ao escolher o arquivo, em 960x540", (fp.preview._img.width(), fp.preview._img.height()) == (960, 540)
+              and "960x540" in fp.preview_info.text() and "cache" not in fp.preview_info.text())
+        check("prévia: não usa o painel de tarefas", not wf.runner.busy and wf.pages["frame"].fp_runner is not wf.runner)
+        before = fp.preview._img.copy()
+        fp.exposure.setValue(-2.0)
+        until(lambda: fp.preview._img is not None and fp.preview._img != before and not fp.preview._loading and "cache" in fp.preview_info.text(), 60000)
+        check("prévia: um ajuste refaz só o tone mapping (quadro em cache) e escurece a imagem",
+              fp.preview._img.pixelColor(480, 270).lightness() < before.pixelColor(480, 270).lightness())
+        n = len([f for f in os.listdir(fp._pv_dir) if f.startswith("fp_")])
+        fp.exposure.setValue(-1.0); fp.exposure.setValue(-1.5); fp.exposure.setValue(-0.5)     # várias mudanças seguidas viram uma só
+        until(lambda: not fp._pv_timer.isActive() and not fp._pv_dirty and not fp.fp_runner.busy and not fp.preview._loading, 60000)
+        check("prévia: ajustes seguidos não decodificam de novo", len([f for f in os.listdir(fp._pv_dir) if f.startswith("fp_")]) == n)
+        fp.by_frame.setChecked(True); fp.frame_no.setValue(4)
+        until(lambda: not fp._pv_timer.isActive() and not fp._pv_dirty and not fp.fp_runner.busy and not fp.preview._loading, 60000)
+        check("prévia: outro quadro vira outra entrada de cache", len([f for f in os.listdir(fp._pv_dir) if f.startswith("fp_")]) == n + 1)
+        fp.input.setText("")
+        wait(100)
+        check("prévia: sem arquivo a imagem some", fp.preview._img is None)
+        wf.close()
+        R.program_and_prefix = FAKE
 check("nenhuma janela extra apareceu durante todo o teste: %s" % sorted(set(_flash)), not _flash)
 R.program_and_prefix = REAL
 print("RESULTADO:", sum(ok), "/", len(ok))

@@ -44,7 +44,7 @@ from pathlib import Path
 __version__ = "1.5.0"
 PROTOCOL_VERSION = 2
 # What a controlling program (the GUI) may rely on; listed by `describe`, `doctor` and the `hello` event.
-FEATURES = ("json", "control", "begin", "stage-progress", "describe", "log-events", "isolation", "update-check", "dash-live", "preview", "fetch-tool")
+FEATURES = ("json", "control", "begin", "stage-progress", "describe", "log-events", "isolation", "update-check", "dash-live", "preview", "frame-preview", "fetch-tool")
 NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
 PJ = False          # machine mode: --json (protocol v2) or the legacy --progress-json
 JSONL = False       # --json: stdout carries ONLY one JSON object per line
@@ -7392,6 +7392,72 @@ def cmd_frame(a):
     return 0
 
 
+FRAME_PREVIEW_KEEP = 24                                               # decoded preview frames kept in the cache folder
+
+
+def cmd_frame_preview(a):
+    """
+    Live SDR preview of the Frame capture page. The frame is decoded ONCE (base layer only, no LCEVC: the preview is smaller than
+    the base) at the preview size and kept as a 16-bit HDR PNG in the cache folder; every call with other tone mapping settings
+    only repeats the HDR -> SDR conversion on that small picture, so it is fast.
+    """
+    try:
+        import numpy  # noqa: F401
+    except ImportError:
+        raise Fail("A prévia precisa de numpy e Pillow: pip install numpy pillow")
+    set_steps([("decode", "Decodificar o quadro"), ("tone", "Aplicar o tone mapping")])
+    set_stages({"decode": 80, "tone": 20})
+    ff = find_tool("ffmpeg", a.ffmpeg)[0]
+    src = Path(a.input).resolve()
+    if not src.is_file():
+        raise Fail(f"Arquivo não encontrado: {src}")
+    width = max(160, min(int(a.width), 3840))
+    cache = Path(a.cache_dir).resolve() if a.cache_dir else Path(tempfile.gettempdir()) / "dtv_frame_preview"
+    cache.mkdir(parents=True, exist_ok=True)
+    key = hashlib.sha1(json.dumps([file_sig(src), a.time, a.frame, width, bool(a.slow_seek)]).encode()).hexdigest()[:16]
+    hdr_png = cache / f"fp_{key}.png"
+    step("decode", "running")
+    cached, rgb, hdr = False, None, None
+    if hdr_png.is_file():
+        try:
+            rgb, hdr = read_png16_hdr(hdr_png)
+            cached = True
+        except Exception:
+            hdr_png.unlink(missing_ok=True)
+    if not cached:
+        info = probe_streams(ff, src)
+        if info["video"]["trc"] == "arib-std-b67":
+            raise Fail("Fonte HLG detectada; esta ferramenta trata apenas PQ (SMPTE ST 2084).")
+        m = re.match(r"(\d+)x(\d+)", str(info["video"]["size"] or ""))
+        if not m:
+            raise Fail("Não consegui determinar o tamanho do vídeo.")
+        w0, h0 = int(m.group(1)), int(m.group(2))
+        height = max(2, int(round(width * h0 / w0 / 2)) * 2)
+        loc = locate_frame(src, a)
+        rgb = decode_frame_rgb48(ff, src, loc, a, f"{width}x{height}", False)
+        hdr = probe_hdr10(ff, src)
+        tmp = hdr_png.with_name(hdr_png.stem + ".part.png")
+        write_png16_hdr(tmp, rgb, hdr)
+        os.replace(tmp, hdr_png)
+        olds = sorted((p for p in cache.glob("fp_*.png") if p != hdr_png), key=lambda p: p.stat().st_mtime, reverse=True)
+        for p in olds[FRAME_PREVIEW_KEEP - 1:]:
+            p.unlink(missing_ok=True)
+    step("decode", "done", "em cache" if cached else f"{rgb.shape[1]}x{rgb.shape[0]}")
+    step("tone", "running")
+    peak = a.peak_nits or hdr["maxcll"] or hdr["lmax"]
+    img8 = tonemap_sdr(rgb, hdr, a.tonemap, a.white_nits, float(peak), a.exposure, a.desat, a.saturation)
+    out = Path(a.output).resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    save_sdr(img8, out, "png", 95)
+    step("tone", "done")
+    outs = [{"kind": "frame-preview", "title": "Prévia SDR", "path": str(out), "size": out.stat().st_size,
+             "width": int(rgb.shape[1]), "height": int(rgb.shape[0]), "cached": cached}]
+    ev(type="result", out=str(out), outputs=outs, notes=NOTES, rows=[["Prévia", f"{rgb.shape[1]}x{rgb.shape[0]}" + (" · quadro em cache" if cached else "")],
+                                                                    ["Tone mapping SDR", tone_args_summary(a)]])
+    progress("tone", 1.0, force=True)
+    return 0
+
+
 # ──────────────────────────── preview (Cortar MP4) ────────────────────────────
 PREVIEW_TONEMAP = ("zscale=t=linear:npl=100", "format=gbrpf32le", "zscale=p=bt709", "tonemap=tonemap=hable:desat=0",
                    "zscale=t=bt709:m=bt709:r=tv", "format=yuv420p")
@@ -7971,7 +8037,7 @@ def cmd_adb_access(a):
     say(f"adb: {adb}", "ok")
     made = {"api": False, "media": 0, "scan": set()}          # forwards this run created (removed when it ends)
     state = {"device_state": "", "action": "", "api_ok": False, "player": None, "media": "", "media_port": 0, "local_url": "", "changed": False,
-             "manifest": "", "forwards": [], "ports": [], "error": "", "cycle": 0, "serial": serial}
+             "manifest": "", "forwards": [], "ports": [], "error": "", "cycle": 0, "serial": serial, "local_port": 0}
 
     def emit():
         ev(type="adb", **{k: v for k, v in state.items()})
@@ -8091,11 +8157,14 @@ def cmd_adb_access(a):
             elif media != last_media:
                 try:
                     port, url = media_local_url(media)
-                    if made["media"] and made["media"] != port and made["media"] != a.api_port:
+                    lport = a.local_port or port
+                    if lport != port:
+                        url = url.replace(f"127.0.0.1:{port}", f"127.0.0.1:{lport}", 1)
+                    if made["media"] and made["media"] != lport and made["media"] != a.api_port:
                         unforward(made["media"])
-                    forward(port, port)
-                    made["media"] = port
-                    state.update(media_port=port, local_url=url, changed=last_media is not None)
+                    forward(lport, port)
+                    made["media"] = lport
+                    state.update(media_port=port, local_port=lport, local_url=url, changed=last_media is not None)
                     last_media = media
                     say(f"Mídia disponível localmente em: {url}", "ok")
                 except Fail as e:
@@ -8112,7 +8181,7 @@ def cmd_adb_access(a):
                 state["manifest"] = ""
             if a.scan_ports:
                 try:
-                    state["ports"] = scan({a.api_port, state["media_port"]})
+                    state["ports"] = scan({a.api_port, state["media_port"], state["local_port"]})
                 except Fail as e:
                     note(f"Varredura de portas: {e}")
             state["forwards"] = list_forwards()
@@ -8128,7 +8197,7 @@ def cmd_adb_access(a):
                 unforward(port)
     step("watch", "done")
     rows = [["Aparelho", serial], ["Mídia no aparelho", state["media"] or "—"], ["Endereço local", state["local_url"] or "—"]]
-    ev(type="result", out=state["local_url"], outputs=[], notes=NOTES, rows=rows, adb={k: state[k] for k in ("serial", "media", "local_url", "media_port")})
+    ev(type="result", out=state["local_url"], outputs=[], notes=NOTES, rows=rows, adb={k: state[k] for k in ("serial", "media", "local_url", "media_port", "local_port")})
     return 0
 
 
@@ -8188,6 +8257,7 @@ HELP_TEXTS = {
                     "--audio-delay": "delay in ms for the tracks added by --mux (default 0)", **_MP_HELP},
     "transcode": {"--crf": "quality: x265 CRF (default 18), NVENC CQ (22), SVT-AV1 CRF (28)", "--container": "auto (MP4, or MKV when PCM/FLAC tracks need it), mp4 or mkv", **_MP_HELP},
     "frame": {"--jpg-quality": "JPEG quality, 1-95 (default 95)", "--avif-crf": "AVIF quality (libaom CRF; default 18)"},
+    "frame-preview": {"--jpg-quality": "not used here (the preview is always a PNG)"},
     "sdr": {"-o": "base name of the output (default: the PNG name without _hdr)", "--jpg-quality": "JPEG quality, 1-95 (default 95)"},
 }
 
@@ -8423,6 +8493,22 @@ def build_parser():
         sp.add_argument("--no-tonemap", action="store_true", help="do not convert HDR to SDR (colours look washed out)")
         sp.add_argument("--width", type=int, default=960, help="width of the picture (default 960)")
 
+    s_fp = sub.add_parser("frame-preview", help="SDR preview of one frame for the Frame capture page (decoded once, cached; no LCEVC)")
+    s_fp.add_argument("input", help="single-track MP4 (VVC + LCEVC SEI + MPEG-H or a plain HDR10 file)")
+    g = s_fp.add_mutually_exclusive_group(required=True)
+    g.add_argument("--time", help="HH:MM:SS.mmm, MM:SS or seconds (nearest frame)")
+    g.add_argument("--frame", type=int, help="frame number in display order, starting at 1")
+    s_fp.add_argument("-o", "--output", required=True, help="PNG file of the SDR preview (overwritten)")
+    s_fp.add_argument("--width", type=int, default=960, help="width of the preview in pixels (default 960; the height keeps the aspect ratio)")
+    s_fp.add_argument("--cache-dir", default="", help="folder of the decoded preview frames (default: <system temp>/dtv_frame_preview)")
+    s_fp.add_argument("--slow-seek", action="store_true", help="decode from the start of the file (slow, no IDR lookup)")
+    tone_flags(s_fp)
+    tool_flags(s_fp, ("ffmpeg",))
+    machine_flags(s_fp)
+    s_fp.add_argument("-v", "--verbose", action="store_true")
+    s_fp.add_argument("--no-color", action="store_true")
+    s_fp.add_argument("--ascii", action="store_true")
+
     s_pv = sub.add_parser("preview", help="extract still frames (scaled, SDR) at some instants, for the Cut MP4 preview")
     preview_flags(s_pv)
     s_pv.add_argument("--time", action="append", required=True, metavar="T", help="instant (HH:MM:SS.mmm, MM:SS or seconds); repeat for more frames")
@@ -8490,8 +8576,9 @@ def build_parser():
     s_adb.add_argument("device", help="IP (or IP:port) of the device, or the adb serial of a USB one")
     s_adb.add_argument("--adb", default="", metavar="PATH", help="adb executable (default: PATH, Android SDK or ./platform-tools)")
     s_adb.add_argument("--api-port", type=int, default=ADB_API_PORT, help=f"port of the media-player API on the device (default {ADB_API_PORT})")
-    s_adb.add_argument("--media-port", type=int, default=0, metavar="PORT", help="fixed local port for the media stream (0 = same as device)")
     s_adb.add_argument("--player-id", default="1", help="media player id (default 1)")
+    s_adb.add_argument("--local-port", type=int, default=0, metavar="PORT",
+                       help="port on THIS computer for the stream (default 0 = the same port the device uses)")
     s_adb.add_argument("--watch", action="store_true", help="keep checking and redo the forward whenever currentMedia changes")
     s_adb.add_argument("--interval", type=float, default=5.0, metavar="SEC", help="seconds between checks with --watch (default 5)")
     s_adb.add_argument("--connect-timeout", type=float, default=30.0, metavar="SEC", help="how long to wait for the device (default 30)")
@@ -8783,7 +8870,7 @@ def main(argv=None):
     handlers = {"ts-tv3": cmd_ts_tv3, "mpegh-scan": cmd_mpegh_scan, "mpegh-audio": cmd_mpegh_audio,
                 "mp4-cut": cmd_mp4_cut, "dash-capture": cmd_dash_capture, "doctor": cmd_doctor, "check-update": cmd_check_update,
                 "transcode": cmd_transcode, "frame": cmd_frame, "sdr": cmd_sdr,
-                "preview": cmd_preview, "play": cmd_play, "fetch-tool": cmd_fetch_tool, "dash-info": cmd_dash_info}
+                "preview": cmd_preview, "frame-preview": cmd_frame_preview, "play": cmd_play, "fetch-tool": cmd_fetch_tool, "dash-info": cmd_dash_info}
     handlers["adb-access"] = cmd_adb_access
     try:
         return handlers[args.cmd](args) or 0

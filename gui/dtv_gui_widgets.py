@@ -32,10 +32,33 @@ class FormLayout(QFormLayout):
     their field (not for very tall fields such as lists and text areas, where the top is the natural place).
     """
 
-    def __init__(self, *args):
+    LABEL_W = 130          # largura da coluna dos rótulos (o mockup usa 130 px; 150/170 nos formulários mais largos)
+
+    def __init__(self, *args, label_w: int = 0):
         super().__init__(*args)
-        h = self.labelAlignment() & Qt.AlignmentFlag.AlignHorizontal_Mask
-        self.setLabelAlignment(h | Qt.AlignmentFlag.AlignVCenter)
+        self.label_w = label_w or self.LABEL_W
+        self.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        self.setHorizontalSpacing(12)
+        self.setVerticalSpacing(12)
+
+    def _style_label(self, row: int):
+        li = self.itemAt(row, QFormLayout.ItemRole.LabelRole)
+        lw = li.widget() if li is not None else None
+        if isinstance(lw, QLabel):
+            lw.setMinimumWidth(self.label_w)
+            lw.setWordWrap(True)
+            if not isinstance(lw, MutedLabel):
+                set_px(lw, 13)
+                lw.setProperty("formLabel", True)
+                tone(lw, 0.77)
+
+    def addRow(self, *a):
+        super().addRow(*a)
+        self._style_label(self.rowCount() - 1)
+
+    def insertRow(self, row, *a):
+        super().insertRow(row, *a)
+        self._style_label(row)
 
     def setGeometry(self, rect):
         super().setGeometry(rect)
@@ -56,6 +79,44 @@ class FormLayout(QFormLayout):
 def mix(a: QColor, b: QColor, t: float) -> QColor:
     return QColor(round(a.red() * t + b.red() * (1 - t)), round(a.green() * t + b.green() * (1 - t)),
                   round(a.blue() * t + b.blue() * (1 - t)))
+
+
+def set_px(w: QWidget, px: int, weight=None):
+    """Tamanho de fonte em pixels lógicos (como o mockup: 12/13/14/28 px), mantendo a família do sistema."""
+    f = w.font()
+    f.setPixelSize(px)
+    if weight is not None:
+        f.setWeight(weight)
+    w.setFont(f)
+
+
+def tone(w: QWidget, t: float):
+    """Cor do texto = mistura do texto normal com o fundo (t=1 texto pleno; ~0.77 secundário; ~0.63 apagado), recalculada ao trocar o tema."""
+    def apply():
+        pal = QApplication.palette()
+        R = QPalette.ColorRole
+        p = w.palette()
+        p.setColor(R.WindowText, mix(pal.color(R.WindowText), pal.color(R.Window), t))
+        w.setPalette(p)
+    apply()
+    w._tone_apply = apply
+    w.installEventFilter(_ToneWatch(w))
+
+
+class _ToneWatch(QObject):
+    def __init__(self, w):
+        super().__init__(w)
+        self._busy = False
+
+    def eventFilter(self, o, e):
+        if e.type() == QEvent.Type.ApplicationPaletteChange or (e.type() == QEvent.Type.PaletteChange and not getattr(self, '_busy', True)):
+            self._busy = True
+            try:
+                o.setPalette(QPalette())
+                o._tone_apply()
+            finally:
+                self._busy = False
+        return False
 
 
 class Colors:
@@ -154,30 +215,25 @@ class CardBox(QFrame):
         super().__init__(parent)
         self.setFrameShape(QFrame.Shape.NoFrame)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(16, 10, 16, 14)
-        lay.setSpacing(8)
+        lay.setContentsMargins(20, 16, 20, 16)           # mockup: 16 × 20
+        lay.setSpacing(12)
         self.outer = lay
-        self.head = MutedLabel(title, parent=self)       # com o pai desde a criação: um widget sem pai que é mostrado vira uma janela que pisca
+        self.head = QLabel(title, self)                  # com o pai desde a criação: um widget sem pai que é mostrado vira uma janela que pisca
         self.head.setWordWrap(False)
-        f = self.head.font()
-        f.setBold(True)
-        self.head.setFont(f)
+        set_px(self.head, 14, QFont.Weight.DemiBold)     # título do cartão: 14 px seminegrito
         lay.addWidget(self.head)
         self.head.setVisible(bool(title))
         self.body = QVBoxLayout()
-        self.body.setSpacing(8)
+        self.body.setSpacing(12)
         if expand:
             lay.addLayout(self.body, 1)      # o conteúdo ocupa a altura que sobrar (ex.: diagrama ao lado de uma lista alta)
         else:
             lay.addLayout(self.body)
             lay.addStretch(1)                # cartões esticados pelo vizinho mantêm o conteúdo no topo
 
-    def form(self) -> QFormLayout:
-        f = FormLayout()
+    def form(self, label_w: int = 0) -> QFormLayout:
+        f = FormLayout(label_w=label_w)
         f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
-        f.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        f.setHorizontalSpacing(14)
-        f.setVerticalSpacing(8)
         self.body.addLayout(f)
         return f
 
@@ -188,17 +244,137 @@ class CardBox(QFrame):
         win, fg = pal.color(R.Window), pal.color(R.WindowText)
         dark = win.lightness() < 128
         # Translúcidos (como as camadas do Windows 11): o que está atrás (Mica ou a cor da janela) aparece através do cartão
-        fill = QColor(255, 255, 255, 14) if dark else QColor(255, 255, 255, 150)
-        border = QColor(255, 255, 255, 26) if dark else QColor(0, 0, 0, 24)
+        fill = QColor(255, 255, 255, 17) if dark else QColor(255, 255, 255, 150)
+        border = QColor(255, 255, 255, 16) if dark else QColor(0, 0, 0, 24)
         return fill, border
+
+    def set_accent(self, on: bool = True):
+        """Cartão em destaque (o resultado da página): borda na cor de destaque e fundo levemente tingido por ela."""
+        self._accent = on
+        self.update()
 
     def paintEvent(self, _):
         fill, border = self.colors(self)
+        if getattr(self, "_accent", False):
+            acc = accent_of(QApplication.palette())
+            border = acc
+            fill = QColor(acc.red(), acc.green(), acc.blue(), 30)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(QPen(border, 1))
         p.setBrush(fill)
         p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+
+class ActionBar(QWidget):
+    """Barra de comandos fixa no pé da página (mockup: 60 px, linha no topo): dica à esquerda e, à direita, Atividade, Parar,
+    botão secundário e botão principal (36 px de altura; o principal tem no mínimo 120 px)."""
+    BTN_H = 36
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.lay = QHBoxLayout(self)
+        self.lay.setContentsMargins(32, 12, 32, 12)
+        self.lay.setSpacing(8)
+        self.setMinimumHeight(60)
+        self.hint = QLabel("", self)
+        self.hint.setWordWrap(True)
+        set_px(self.hint, 13)
+        self.hint.setMinimumHeight(18)
+        self._kind = ""
+        self._paint_hint()
+        self.hint.installEventFilter(self)
+        self.lay.addWidget(self.hint, 1)
+        self.activity = QPushButton("Atividade", self)
+        self.activity.setToolTip("Mostrar ou ocultar o painel de Atividade")
+        self.activity.setVisible(False)
+        self.stop = QPushButton("Parar", self)
+        self.stop.setVisible(False)
+        px = QPixmap(10, 10)
+        px.fill(Qt.GlobalColor.transparent)
+        pp = QPainter(px)
+        pp.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pp.setPen(Qt.PenStyle.NoPen)
+        pp.setBrush(QColor("#ff99a4"))
+        pp.drawRoundedRect(QRectF(0, 0, 10, 10), 2, 2)
+        pp.end()
+        self.stop.setIcon(QIcon(px))
+        self.stop.setIconSize(QSize(10, 10))
+        for b in (self.activity, self.stop):
+            b.setMinimumHeight(self.BTN_H)
+            self.lay.addWidget(b)
+        self._sec: list = []
+        self._primary = None
+
+    def _style(self, b: QPushButton, primary: bool):
+        b.setMinimumHeight(self.BTN_H)
+        if primary:
+            b.setMinimumWidth(120)
+
+    def set_primary(self, b: QPushButton):
+        self._style(b, True)
+        if self._primary is None:
+            self._primary = b
+        self.lay.addWidget(b)
+
+    def add_secondary(self, b: QPushButton):
+        self._style(b, False)
+        self._sec.append(b)
+        i = self.lay.indexOf(self._primary) if self._primary is not None else -1
+        self.lay.insertWidget(i if i >= 0 else self.lay.count(), b)
+
+    def set_hint(self, text: str, kind: str = ""):
+        self._kind = kind
+        self.hint.setText(text)
+        self._paint_hint()
+
+    def _paint_hint(self):
+        pal = QApplication.palette()
+        R = QPalette.ColorRole
+        c = Colors(self.hint)
+        col = {"warn": QColor("#fce100") if c.dark else QColor("#9d5d00"), "err": c.err}.get(self._kind) or mix(pal.color(R.WindowText), pal.color(R.Window), 0.63)
+        p = self.hint.palette()
+        p.setColor(R.WindowText, col)
+        self.hint.setPalette(p)
+
+    def eventFilter(self, o, e):
+        if o is self.hint and e.type() == QEvent.Type.PaletteChange and not getattr(self, "_in", False):
+            self._in = True
+            try:
+                self.hint.setPalette(QPalette())
+                self._paint_hint()
+            finally:
+                self._in = False
+        return False
+
+    def paintEvent(self, _):
+        dark = self.palette().color(QPalette.ColorRole.Window).lightness() < 128
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor(255, 255, 255, 8) if dark else QColor(255, 255, 255, 120))
+        p.fillRect(0, 0, self.width(), 1, QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 22))
+        p.end()
+
+
+class ContentFrame(QWidget):
+    """Área de conteúdo à direita do menu: camada própria com o canto superior esquerdo arredondado (8 px) e uma linha fina no topo e à esquerda."""
+
+    def paintEvent(self, _):
+        dark = self.palette().color(QPalette.ColorRole.Window).lightness() < 128
+        r = QRectF(self.rect()).adjusted(0.5, 0.5, 0.5, 0.5)
+        path = QPainterPath()
+        rad = 8.0
+        path.moveTo(r.left(), r.bottom())
+        path.lineTo(r.left(), r.top() + rad)
+        path.arcTo(r.left(), r.top(), 2 * rad, 2 * rad, 180, -90)
+        path.lineTo(r.right(), r.top())
+        path.lineTo(r.right(), r.bottom())
+        path.closeSubpath()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 20), 1))
+        p.setBrush(QColor(0, 0, 0, 34) if dark else QColor(255, 255, 255, 140))
+        p.drawPath(path)
+        p.end()
 
 
 def svg_icon(path, normal: QColor, selected: QColor, size: int = 18) -> QIcon:
@@ -348,12 +524,15 @@ class CollapseHeader(QAbstractButton):
         self.setCheckable(True)
         self.setAttribute(Qt.WidgetAttribute.WA_Hover, True)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        f = self.font()
-        f.setBold(True)
-        self.setFont(f)
+        set_px(self, 14, QFont.Weight.DemiBold)
+        self.summary = ""
+
+    def set_summary(self, text: str):
+        self.summary = text
+        self.update()
 
     def sizeHint(self):
-        return QSize(160, max(self.fontMetrics().height() + 14, 32))
+        return QSize(160, max(self.fontMetrics().height() + 10, 28))
 
     def paintEvent(self, _):
         pal = self.palette()
@@ -383,7 +562,22 @@ class CollapseHeader(QAbstractButton):
             path.moveTo(cx - 2, cy - 4); path.lineTo(cx + 2, cy); path.lineTo(cx - 2, cy + 4)
         p.drawPath(path)
         p.setPen(fg)
-        p.drawText(QRectF(34, 0, self.width() - 40, self.height()), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft), self.text())
+        right = self.width() - 10
+        if self.summary:                                  # resumo do que está configurado, à direita (13 px, apagado)
+            f = QFont(self.font())
+            f.setPixelSize(13)
+            f.setWeight(QFont.Weight.Normal)
+            fm = QFontMetrics(f)
+            txt = fm.elidedText(self.summary, Qt.TextElideMode.ElideRight, max(self.width() // 2, 120))
+            w = fm.horizontalAdvance(txt)
+            p.save()
+            p.setFont(f)
+            p.setPen(mix(fg, self.palette().color(QPalette.ColorRole.Window), 0.63))
+            p.drawText(QRectF(right - w, 0, w, self.height()), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight), txt)
+            p.restore()
+            right -= w + 12
+        p.drawText(QRectF(34, 0, max(right - 34, 20), self.height()), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft),
+                   QFontMetrics(self.font()).elidedText(self.text(), Qt.TextElideMode.ElideRight, int(max(right - 34, 20))))
         p.end()
 
 
@@ -397,11 +591,11 @@ class Collapsible(QWidget):
         self.btn.setChecked(expanded)
         self.body = QWidget()
         self.content = QVBoxLayout(self.body)
-        self.content.setContentsMargins(20, 4, 0, 4)
+        self.content.setContentsMargins(20, 4, 0, 4) if flat else self.content.setContentsMargins(14, 0, 0, 0)
+        self.content.setSpacing(12)
         lay = QVBoxLayout(self)
-        m = 0 if flat else 12
-        lay.setContentsMargins(m - 4 if not flat else 0, 4 if not flat else 0, m - 4 if not flat else 0, 4 if not flat else 0)
-        lay.setSpacing(2)
+        lay.setContentsMargins(0, 0, 0, 0) if flat else lay.setContentsMargins(16, 12, 16, 12)     # cartão: 12 × 16 + o recuo do cabeçalho = 16 × 20 do mockup
+        lay.setSpacing(2 if flat else 12)
         lay.addWidget(self.btn)
         lay.addWidget(self.body)
         self.btn.toggled.connect(self._sync)
@@ -416,6 +610,9 @@ class Collapsible(QWidget):
         p.setPen(QPen(border, 1))
         p.setBrush(fill)
         p.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+    def set_summary(self, text: str):
+        self.btn.set_summary(text)
 
     def _sync(self, on: bool):
         self.btn.update()
@@ -963,9 +1160,10 @@ class SpeakerDiagram(Card):
 class ImagePreview(Card):
     """Pré-visualização desenhada (proporção 16:9, ajustada à largura): nunca força a página a ficar mais larga."""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, max_h: int = 380):
         super().__init__(parent)
         self._img = None
+        self._max_h = max_h
         self._loading, self._angle, self._busy_text = False, 0, ""
         self._spin = QTimer(self, interval=40)
         self._spin.timeout.connect(self._tick)
@@ -992,8 +1190,8 @@ class ImagePreview(Card):
 
     def heightForWidth(self, w):
         if self._img is not None and self._img.width():
-            return min(380, max(90, int(w * self._img.height() / self._img.width())))
-        return min(380, int(w * 9 / 16))
+            return min(self._max_h, max(90, int(w * self._img.height() / self._img.width())))
+        return min(self._max_h, int(w * 9 / 16))
 
     def sizeHint(self):
         from PySide6.QtCore import QSize
@@ -1376,22 +1574,28 @@ def reveal_in_file_manager(path: str):
 class TaskPanel(QWidget):
     """Painel “Atividade”: estado + progresso total do processo atual e abas Progresso / Resultado / Registro."""
     stopRequested = Signal(bool)
+    closeRequested = Signal()
 
     def paintEvent(self, e):
-        # camada levemente diferente do fundo (sem linha divisória); é translúcida, então o Mica continua aparecendo
-        dark = self.palette().color(QPalette.ColorRole.Window).lightness() < 128
+        # gaveta sobre o conteúdo: opaca (o que está embaixo não pode aparecer através), com uma linha na borda esquerda
+        pal = self.palette()
+        win = pal.color(QPalette.ColorRole.Window)
+        dark = win.lightness() < 128
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(255, 255, 255, 12) if dark else QColor(255, 255, 255, 110))
+        p.fillRect(self.rect(), mix(QColor("#ffffff"), win, 0.05) if dark else mix(QColor("#ffffff"), win, 0.6))
+        p.fillRect(0, 0, 1, self.height(), QColor(255, 255, 255, 30) if dark else QColor(0, 0, 0, 30))
         p.end()
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedWidth(372)
+        self.setFixedWidth(380)
         h = QLabel("Atividade")
-        f = h.font()
-        f.setBold(True)
-        f.setPointSizeF(f.pointSizeF() * 1.15)
-        h.setFont(f)
+        set_px(h, 16, QFont.Weight.DemiBold)
+        close = QToolButton()
+        close.setText("✕")
+        close.setAutoRaise(True)
+        close.setToolTip("Ocultar (o processo continua)")
+        close.clicked.connect(self.closeRequested)
         self.stop_btn = QPushButton("Parar")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self._stop_clicked)
@@ -1399,6 +1603,7 @@ class TaskPanel(QWidget):
         top.addWidget(h)
         top.addStretch(1)
         top.addWidget(self.stop_btn)
+        top.addWidget(close)
 
         self.card = CardBox()
         self.state_lb = QLabel("Ocioso")

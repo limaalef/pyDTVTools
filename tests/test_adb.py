@@ -233,3 +233,15 @@ def test_build_strips_the_feature_from_core_and_gui():
     assert "gui/icons/adb.svg" in prebuild.REMOVE_FILES and not (ROOT / "gui" / "dtv_gui_adb.py").exists()
     with pytest.raises(RuntimeError):
         prebuild.strip("x = 1\n", ["-ADB"])
+
+
+@posix
+def test_local_port_is_the_output_port(env):
+    """--local-port: o endereço entregue e o redirecionamento usam a porta escolhida neste computador; a do aparelho não muda."""
+    r = subprocess.run(env.args("--local-port", "9000"), capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr
+    ev = [e for e in events(r.stdout) if e.get("type") == "adb"]
+    assert ev[-1]["local_url"] == "http://127.0.0.1:9000/ch1/manifest.mpd"
+    fw = (env.dir / "forwards").read_text()
+    assert f"tcp:9000 tcp:{env.mport}" in fw
+    assert "tcp:9000" in env.removed()
