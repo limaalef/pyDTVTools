@@ -14,6 +14,18 @@ QSettings.setPath(QSettings.Format.NativeFormat, QSettings.Scope.UserScope, cfg)
 app = G.make_app(["x"])
 QSettings().setValue("update/auto", False)       # os testes não consultam a internet (verificação de atualização desligada)
 
+# Janelas extras: qualquer widget de nível superior (que não seja a janela principal, diálogo ou menu) que seja mostrado é uma janela que pisca na tela
+from PySide6.QtCore import QObject, QEvent
+from PySide6.QtWidgets import QWidget, QDialog, QMenu
+_flash = []
+class _FlashWatch(QObject):
+    def eventFilter(self, o, e):
+        if e.type() == QEvent.Type.Show and isinstance(o, QWidget) and o.isWindow() and not isinstance(o, (G.MainWindow, QDialog, QMenu)) \
+                and type(o).__name__ not in ("QTipLabel", "QComboBoxPrivateContainer", "QCompleter"):
+            _flash.append(type(o).__name__)
+        return False
+_fw = _FlashWatch(); app.installEventFilter(_fw)
+
 def wait(ms):
     l = QEventLoop(); QTimer.singleShot(ms, l.quit); l.exec()
 def until(pred, t=20000):
@@ -558,6 +570,29 @@ w.panel.stop_btn.click(); until(lambda: not w.runner.busy); wait(300)
 check("dash: 'Forçar parada' do painel termina o processo e fecha o cartão", pg.live.badge._text == "Interrompida")
 w.runner.env_extra.pop("FAKE_HOLD", None); os.environ.pop("FAKE_HOLD", None)
 w.close()
+# --- 1i. Formulários: o texto ao lado do campo fica centralizado na linha
+w = G.MainWindow(); w.show(); wait(500); done(w); wait(200)
+from PySide6.QtWidgets import QFormLayout as _QF
+bad, rows = [], 0
+for key, page in w.pages.items():
+    w.nav_to(key); wait(150)
+    for f in page.findChildren(_QF):
+        if not (f.labelAlignment() & Qt.AlignmentFlag.AlignVCenter):
+            bad.append((key, "alinhamento"))
+        f.activate()
+        for r in range(f.rowCount()):
+            li, fi = f.itemAt(r, _QF.ItemRole.LabelRole), f.itemAt(r, _QF.ItemRole.FieldRole)
+            if li is None or fi is None or not li.widget() or not li.widget().isVisible() or fi.geometry().height() <= 0:
+                continue
+            rows += 1
+            lg, fg = li.widget().geometry(), fi.geometry()
+            if abs((lg.top() + lg.height() / 2) - (fg.top() + fg.height() / 2)) > 2:
+                bad.append((key, r, lg.getRect(), fg.getRect()))
+check("formulários: texto ao lado do campo centralizado (%d linhas)" % rows, rows > 20 and not bad)
+if bad:
+    print("DEBUG", bad[:6])
+w.close()
+check("nenhuma janela extra apareceu durante todo o teste: %s" % sorted(set(_flash)), not _flash)
 R.program_and_prefix = REAL
 print("RESULTADO:", sum(ok), "/", len(ok))
 sys.exit(0 if all(ok) else 1)

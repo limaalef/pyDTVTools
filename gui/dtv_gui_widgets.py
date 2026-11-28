@@ -25,6 +25,34 @@ from PySide6.QtWidgets import (QAbstractButton, QStyledItemDelegate, QStyleOptio
 
 
 # ───────────────────────────── cores / formatação ─────────────────────────────
+class FormLayout(QFormLayout):
+    """
+    Every form of the program: the text beside a field is centred on the row. QFormLayout ignores the vertical part of
+    setLabelAlignment and pins the label to the top of the row, so after each layout pass the labels are moved to the middle of
+    their field (not for very tall fields such as lists and text areas, where the top is the natural place).
+    """
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        h = self.labelAlignment() & Qt.AlignmentFlag.AlignHorizontal_Mask
+        self.setLabelAlignment(h | Qt.AlignmentFlag.AlignVCenter)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        for r in range(self.rowCount()):
+            li = self.itemAt(r, QFormLayout.ItemRole.LabelRole)
+            fi = self.itemAt(r, QFormLayout.ItemRole.FieldRole)
+            lw = li.widget() if li is not None else None
+            if lw is None or fi is None:
+                continue
+            lg, fg = lw.geometry(), fi.geometry()
+            if fg.height() <= 0 or fg.height() > 4 * max(lg.height(), 24):
+                continue
+            y = fg.top() + (fg.height() - lg.height()) // 2
+            if y != lg.top():
+                lw.move(lg.left(), y)
+
+
 def mix(a: QColor, b: QColor, t: float) -> QColor:
     return QColor(round(a.red() * t + b.red() * (1 - t)), round(a.green() * t + b.green() * (1 - t)),
                   round(a.blue() * t + b.blue() * (1 - t)))
@@ -91,8 +119,8 @@ def draw_text(p: QPainter, x: float, yc: float, text: str, align: str = "left"):
 class MutedLabel(QLabel):
     """Texto secundário: cor derivada da paleta e recalculada quando o tema muda."""
 
-    def __init__(self, text: str = "", small: bool = True):
-        super().__init__(text)
+    def __init__(self, text: str = "", small: bool = True, parent=None):
+        super().__init__(text, parent)
         self.setWordWrap(True)
         self._busy = False
         if small:
@@ -129,13 +157,13 @@ class CardBox(QFrame):
         lay.setContentsMargins(16, 10, 16, 14)
         lay.setSpacing(8)
         self.outer = lay
-        self.head = MutedLabel(title)
+        self.head = MutedLabel(title, parent=self)       # com o pai desde a criação: um widget sem pai que é mostrado vira uma janela que pisca
         self.head.setWordWrap(False)
         f = self.head.font()
         f.setBold(True)
         self.head.setFont(f)
-        self.head.setVisible(bool(title))
         lay.addWidget(self.head)
+        self.head.setVisible(bool(title))
         self.body = QVBoxLayout()
         self.body.setSpacing(8)
         if expand:
@@ -145,7 +173,7 @@ class CardBox(QFrame):
             lay.addStretch(1)                # cartões esticados pelo vizinho mantêm o conteúdo no topo
 
     def form(self) -> QFormLayout:
-        f = QFormLayout()
+        f = FormLayout()
         f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         f.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         f.setHorizontalSpacing(14)
@@ -430,6 +458,10 @@ class FileEdit(QWidget):
         lay.addWidget(self.btn)
         self.btn.clicked.connect(self.browse)
         self.edit.textChanged.connect(self.changed)
+
+    def add_button(self, btn):
+        """Botão extra na mesma linha, depois do 'Procurar…'."""
+        self.layout().addWidget(btn)
 
     def text(self) -> str:
         return self.edit.text().strip()
