@@ -261,6 +261,7 @@ python dtv_tools.py dash-capture URL [--save-dir PASTA] [--save-name NOME] [--li
 | `--subtitles` | Grava também a primeira faixa de legenda do manifesto (TTML/stpp) no MP4, alinhada ao vídeo (por padrão as legendas só são listadas). Use `dash-info` para saber se o stream tem legenda |
 | `--subtitle-format {tx3g,stpp,both}` | Como a legenda é gravada (com `--subtitles`). `tx3g` (padrão) converte o TTML para mov_text, que o ffmpeg, VLC, mpv, QuickTime, a maioria das TVs e Plex/Jellyfin/Emby leem (perde posição e cor, mantém itálico e negrito); `stpp` mantém o TTML original, que só players DASH e o GPAC leem; `both` grava os dois |
 | `--subtitle-sidecar` | Grava também `<vídeo>.<idioma>.srt` ao lado do MP4 |
+| `--keep-lead-in` | Mantém o início da captura sem casamento entre vídeo e áudio (por padrão ele é aparado) |
 | `--max-errors N` | Para e empacota após N falhas consecutivas do manifesto. padrão = 150, `0` = nunca) |
  
 ```
@@ -414,7 +415,7 @@ Eles **não estão incluídos**. Eles podem ser disponibilizados para utilizaç�
 3. `PATH`, caminho salvo como variável do ambiente;
 4. a pasta `tools/` ao lado do script (e suas subpastas diretas)
 
-## Protocolo para máquinas na criação da interfáce gráfica
+## Interface gráfica e protocolo para máquinas
 
 A pasta `gui/` tem uma interface desktop nativa (Qt 6 / PySide6) que executa estes mesmos comandos. Quando uma fila de tarefas termina (com sucesso,
 com erro ou interrompida), ela mostra um **aviso nativo do sistema** (central de notificações do Windows, Central de Notificações do macOS ou o

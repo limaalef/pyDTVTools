@@ -259,6 +259,7 @@ check("legenda: sem a opção a captura não pede legenda", "--subtitles" not in
 dp.subs.setChecked(True)
 check("legenda: com a opção a captura recebe --subtitles", "--subtitles" in dp.build_jobs()[0].args)
 check("legenda: a escolha é salva", QSettings().value("dash/subs", False, bool) is True)
+check("início: a captura apara sozinha (sem opção na interface)", "--keep-lead-in" not in dp.build_jobs()[0].args)
 w.close()
 w = G.MainWindow(); w.show(); wait(200)
 dp2 = w.pages["dash"]

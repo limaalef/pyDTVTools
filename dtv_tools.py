@@ -41,7 +41,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 PROTOCOL_VERSION = 2
 # What a controlling program (the GUI) may rely on; listed by `describe`, `doctor` and the `hello` event.
 FEATURES = ("json", "control", "begin", "stage-progress", "describe", "log-events", "isolation", "update-check", "dash-live", "preview", "fetch-tool")
@@ -1808,6 +1808,300 @@ def retime_mp4_tracks(path, specs, origin_sec):
                     left -= len(chunk)
         os.replace(tmp, path)
     return result
+
+
+def text_track_start(tr, t0):
+    """First sample of a subtitle-like track that is still on screen after t0 (s)."""
+    ts_ = tr["ts"]
+    end = tr.get("dts_end", tr["dts"][-1])
+    for i in range(len(tr["dts"])):
+        e_ = tr["dts"][i + 1] if i + 1 < len(tr["dts"]) else end
+        if mp4_present(tr, i) + (e_ - tr["dts"][i]) / ts_ > t0 + 1e-6:
+            return i
+    return len(tr["dts"]) - 1
+
+
+def plan_lead_in(tables):
+    """
+    Where a freshly packaged capture should start so that every track begins on something decodable and all of them agree on the
+    clock. A capture begins in the middle of the stream: the video may open with frames that precede the first IRAP and the
+    MPEG-H audio with samples that precede its first random access point (no configuration/immediate-playout frame yet).
+    Returns None when nothing has to go, else a dict: t0 (s, the new time 0), start {track_id: first kept sample},
+    dropped {track_id: samples dropped}, v_first (video start sample), a_rap (audio first RAP time).
+    """
+    vt = next((t for t in tables if t.get("handler") == "vide"), None)
+    if vt is None or not vt.get("dts"):
+        return None
+    vsync = vt["sync"] if vt.get("sync") else [0]
+    at = next((t for t in tables if t.get("handler") == "soun" and t.get("dts")), None)
+    a_raps = (at["sync"] if at.get("sync") else list(range(len(at["dts"])))) if at is not None else []
+    a_first = a_raps[0] if a_raps else 0
+    if vsync[0] == 0 and a_first == 0:
+        return None
+    a_rap_t = mp4_present(at, a_first) if at is not None and a_raps else None
+    pick = None
+    for j in vsync:                                   # first video IRAP that is not before the first audio RAP
+        t = mp4_present(vt, j)
+        if a_rap_t is None or t >= a_rap_t - 1e-6:
+            pick = (j, t)
+            break
+    if pick is None:
+        return None
+    j, t0 = pick
+    start = {vt["id"]: j}
+    if at is not None and a_raps:
+        ks = [k for k in a_raps if mp4_present(at, k) <= t0 + 1e-6]
+        start[at["id"]] = ks[-1] if ks else a_raps[0]
+    for tr in tables:
+        if tr["id"] in start or not tr.get("dts"):
+            continue
+        k = text_track_start(tr, t0)
+        start[tr["id"]] = k
+    if not any(start.values()):
+        return None
+    return {"t0": t0, "start": start, "dropped": {i: v for i, v in start.items() if v}, "v_first": j, "a_rap": a_rap_t}
+
+
+def mp4_trim_head(path, plan, dest=None):
+    """
+    Rewrites a regular MP4 without the samples before plan['start'][track_id] and makes `plan['t0']` the new time 0 of every
+    track (edit lists are recomputed, so an audio random access point that precedes t0 is trimmed by the edit). The kept samples
+    are copied into a new 'mdat' (one chunk per sample, interleaved by time): the dropped bytes do not stay in the file.
+    """
+    tables = mp4_tables(path)
+    moov_buf, moov_off, top = mp4_read_moov(path)
+    mbox = next(b for b in top if b[0] == b"moov")
+    tree = _parse_tree(moov_buf)
+    moov_box = _Box(b"moov", b"", tree)
+    mvhd = next(b for b in tree if b.t == b"mvhd")
+    mv_ver = mvhd.data[0]
+    mvts = struct.unpack(">I", mvhd.data[12:16] if mv_ver == 0 else mvhd.data[20:24])[0]
+    t0 = plan["t0"]
+    by_id = {t["id"]: t for t in tables}
+    work = {}
+    track_durs = []
+    for trak in [b for b in tree if b.t == b"trak"]:
+        tkhd = _kid(trak, b"tkhd")
+        tv = tkhd.data[0]
+        tid = struct.unpack(">I", tkhd.data[12:16] if tv == 0 else tkhd.data[20:24])[0]
+        tr = by_id.get(tid)
+        if tr is None or not tr["dts"]:
+            continue
+        mdia = _kid(trak, b"mdia")
+        mdhd = _kid(mdia, b"mdhd")
+        mvv = mdhd.data[0]
+        stbl = _kid(_kid(mdia, b"minf"), b"stbl")
+        ts_ = tr["ts"]
+        n_old = len(tr["dts"])
+        s0 = plan["start"].get(tid, 0)
+        offs_old = mp4_sample_offsets(tr)
+        if len(offs_old) != n_old or len(tr["sizes"]) != n_old:
+            raise Fail("MP4 sample tables are inconsistent; the start was not trimmed.")
+        timed = tr["handler"] in ("vide", "soun")                 # A/V: edit list; text tracks: their own times are shifted instead
+        base = tr["dts"][s0] if timed else 0
+        t0s = int(round(t0 * ts_))
+        dts = [d - base for d in tr["dts"][s0:]] if timed else [max(0, d - t0s) for d in tr["dts"][s0:]]
+        end_old = tr.get("dts_end", tr["dts"][-1])
+        deltas = [dts[i + 1] - dts[i] for i in range(len(dts) - 1)]
+        last = max(0, end_old - tr["dts"][-1])
+        if timed and not last:
+            last = sorted(deltas)[len(deltas) // 2] if deltas else 1
+        deltas.append(last)
+        ctts = tr["ctts"][s0:] if tr["ctts"] else None
+        sizes = tr["sizes"][s0:]
+        sync = [k - s0 for k in tr["sync"] if k >= s0] if tr["sync"] is not None else None
+        edts = _kid(trak, b"edts")
+        if timed:
+            empty_old, mt_old, _ = mp4_edit_info(tr)
+            X = empty_old - mt_old / ts_ - t0
+            Y = -base - X * ts_
+            if Y >= 0:
+                empty_new, mt_new = 0.0, int(round(Y))
+            else:
+                empty_new, mt_new = -Y / ts_, 0
+            end_media = max((dts[i] + (ctts[i] if ctts else 0) + deltas[i]) for i in range(len(dts)))
+            seg = max(1, int(round((end_media - mt_new) * mvts / ts_)))
+            empty_m = int(round(empty_new * mvts))
+            ents = ([(empty_m, -1)] if empty_m else []) + [(seg, mt_new)]
+            if all(e[0] < 2 ** 31 and e[1] < 2 ** 31 for e in ents):
+                elst = _full(0) + struct.pack(">I", len(ents)) + b"".join(struct.pack(">Ii", a_, b_) + struct.pack(">hh", 1, 0) for a_, b_ in ents)
+            else:
+                elst = _full(1) + struct.pack(">I", len(ents)) + b"".join(struct.pack(">Qq", a_, b_) + struct.pack(">hh", 1, 0) for a_, b_ in ents)
+            if edts is None:
+                trak.kids.insert(trak.kids.index(tkhd) + 1, _Box(b"edts", b"", [_Box(b"elst", elst)]))
+            else:
+                edts.kids = [_Box(b"elst", elst)]
+        else:                                                      # no edit list: players read the shifted sample times directly
+            if edts is not None:
+                trak.kids.remove(edts)
+            seg = int(round((dts[-1] + last) * mvts / ts_))
+            empty_m = 0
+        media_dur = dts[-1] + last
+        trak_dur = empty_m + seg
+        if mvv == 0:
+            mdhd.data = mdhd.data[:16] + struct.pack(">I", media_dur) + mdhd.data[20:]
+        else:
+            mdhd.data = mdhd.data[:24] + struct.pack(">Q", media_dur) + mdhd.data[32:]
+        if tv == 0:
+            tkhd.data = tkhd.data[:20] + struct.pack(">I", trak_dur) + tkhd.data[24:]
+        else:
+            tkhd.data = tkhd.data[:28] + struct.pack(">Q", trak_dur) + tkhd.data[36:]
+        track_durs.append(trak_dur)
+        # sample tables (everything the tables carry is rebuilt; the sample description and the grouping descriptions stay)
+        keep = [k for k in stbl.kids if k.t in (b"stsd", b"sgpd")]
+        sbgps = [k for k in stbl.kids if k.t == b"sbgp"]
+        new = [next(k for k in keep if k.t == b"stsd")]
+        runs = _rle(deltas)
+        new.append(_Box(b"stts", _full(0) + struct.pack(">I", len(runs)) + b"".join(struct.pack(">II", c, d) for c, d in runs)))
+        if ctts and any(ctts):
+            ver = 1 if min(ctts) < 0 else 0
+            cr = _rle(ctts)
+            new.append(_Box(b"ctts", _full(ver) + struct.pack(">I", len(cr)) +
+                            b"".join(struct.pack(">Ii" if ver else ">II", c, o) for c, o in cr)))
+        new.append(_Box(b"stsz", _full(0) + struct.pack(">II", 0, len(sizes)) + struct.pack(f">{len(sizes)}I", *sizes)))
+        new.append(_Box(b"stsc", _full(0) + struct.pack(">I", 1) + struct.pack(">III", 1, 1, 1)))
+        new.append(None)                                          # stco / co64, filled when the offsets are known
+        if sync is not None:
+            new.append(_Box(b"stss", _full(0) + struct.pack(">I", len(sync)) + struct.pack(f">{len(sync)}I", *[k + 1 for k in sync])))
+        for g in keep:
+            if g.t == b"sgpd":
+                new.append(g)
+        for g in sbgps:                                           # run-length entries of the grouping: drop the first s0 samples
+            d = g.data
+            hdr = 12 if d[0] == 1 else 8
+            cnt = struct.unpack(">I", d[hdr:hdr + 4])[0]
+            ents_ = [struct.unpack(">II", d[hdr + 4 + 8 * i:hdr + 12 + 8 * i]) for i in range(cnt)]
+            skip, out_ = s0, []
+            for c, idx in ents_:
+                if skip >= c:
+                    skip -= c
+                    continue
+                out_.append((c - skip, idx))
+                skip = 0
+            new.append(_Box(b"sbgp", d[:hdr] + struct.pack(">I", len(out_)) + b"".join(struct.pack(">II", c, i) for c, i in out_)))
+        stbl.kids = new
+        work[tid] = {"stbl": stbl, "offs": offs_old[s0:], "sizes": sizes, "dts": dts, "ts": ts_, "abs": [(tr["dts"][s0 + i]) for i in range(len(dts))]}
+    movie_dur = max(track_durs) if track_durs else 0
+    if mv_ver == 0:
+        mvhd.data = mvhd.data[:16] + struct.pack(">I", movie_dur) + mvhd.data[20:]
+    else:
+        mvhd.data = mvhd.data[:24] + struct.pack(">Q", movie_dur) + mvhd.data[32:]
+
+    total = sum(sum(w["sizes"]) for w in work.values())
+    wide = total + (64 << 20) > 0xFFFFFFFF
+
+    def set_offsets(newoffs):
+        for tid_, w in work.items():
+            o = newoffs.get(tid_) or [0] * len(w["sizes"])
+            kind = b"co64" if wide else b"stco"
+            box = _Box(kind, _full(0) + struct.pack(">I", len(o)) + struct.pack((">%dQ" if wide else ">%dI") % len(o), *o))
+            kids = w["stbl"].kids
+            kids[kids.index(None)] = box if None in kids else None
+            w["stbl"].kids = kids
+
+    # the table is built twice: once with zeros to learn the size of 'moov', then with the real offsets
+    set_offsets({})
+    ftyp = next((b for b in top if b[0] == b"ftyp"), None)
+    head = b""
+    if ftyp:
+        with open(path, "rb") as f:
+            f.seek(ftyp[1])
+            head = f.read(ftyp[2])
+    moov_len = len(_build_tree([moov_box]))
+    mdat_hdr = 16 if total + 8 > 0xFFFFFFF0 else 8
+    base_off = len(head) + moov_len + mdat_hdr
+    order = sorted(((w["abs"][i] / w["ts"], tid_, i) for tid_, w in work.items() for i in range(len(w["sizes"]))))
+    newoffs = {tid_: [0] * len(w["sizes"]) for tid_, w in work.items()}
+    pos = base_off
+    for _, tid_, i in order:
+        newoffs[tid_][i] = pos
+        pos += work[tid_]["sizes"][i]
+    for w in work.values():                                       # replace the placeholder box with the real one
+        w["stbl"].kids = [k for k in w["stbl"].kids if k is not None and k.t not in (b"stco", b"co64")]
+    for tid_, w in work.items():
+        o = newoffs[tid_]
+        box = _Box(b"co64" if wide else b"stco", _full(0) + struct.pack(">I", len(o)) + struct.pack((">%dQ" if wide else ">%dI") % len(o), *o))
+        kids = w["stbl"].kids
+        at_ = next(i for i, k in enumerate(kids) if k.t == b"stsc") + 1
+        kids.insert(at_, box)
+    new_moov = _build_tree([moov_box])
+    if len(new_moov) != moov_len:
+        raise Fail("Internal error while trimming the start (size of 'moov' changed).")
+    check_free_space(Path(path).parent, total + (1 << 24), "trimming the start of the MP4")
+    tmp = dest or (path + ".trim.tmp")
+    with open(path, "rb") as fi, open(tmp, "wb") as fo:
+        fo.write(head)
+        fo.write(new_moov)
+        fo.write(struct.pack(">I4s", 8 + total, b"mdat") if mdat_hdr == 8 else struct.pack(">I4sQ", 1, b"mdat", 16 + total))
+        for _, tid_, i in order:
+            w = work[tid_]
+            fi.seek(next_off(w, i))
+            fo.write(fi.read(w["sizes"][i]))
+    if not dest:
+        os.replace(tmp, path)
+
+
+def next_off(w, i):
+    return w["offs"][i]
+
+
+def verify_trim(tables, plan, n_before):
+    """Checks a trimmed file's tables against the plan. Returns the list of problems (empty = fine)."""
+    bad = []
+    vt = next((t for t in tables if t["handler"] == "vide"), None)
+    if vt is None or not vt["dts"]:
+        return ["sem trilha de vídeo"]
+    if len(vt["dts"]) != n_before[vt["id"]] - plan["start"].get(vt["id"], 0):
+        bad.append("quadros de vídeo")
+    if abs(mp4_present(vt, vt["sync"][0] if vt.get("sync") else 0)) > 0.02:
+        bad.append("o vídeo não começa em 0")
+    if vt.get("sync") and vt["sync"][0] != 0:
+        bad.append("o vídeo não começa num IRAP")
+    for t in tables:
+        if t["id"] not in n_before:
+            continue
+        if len(t["dts"]) != n_before[t["id"]] - plan["start"].get(t["id"], 0):
+            bad.append(f"amostras da trilha {t['id']}")
+        if any(b < a for a, b in zip(t["dts"], t["dts"][1:])):
+            bad.append(f"tempos fora de ordem na trilha {t['id']}")
+        if t["handler"] == "soun" and (mp4_present(t, 0) > 0.02 or (t.get("sync") and t["sync"][0] != 0)):
+            bad.append("o áudio não começa num ponto de acesso alinhado ao vídeo")
+    return bad
+
+
+def trim_lead_in(path):
+    """
+    Plans and applies the start trimming on a packaged capture, checks the result and only then replaces the file (any problem
+    leaves the original untouched and raises). Returns the plan (with a 'text' summary) or None when nothing had to go.
+    """
+    before = mp4_tables(path)
+    plan = plan_lead_in(before)
+    if plan is None:
+        return None
+    n_before = {t["id"]: len(t["dts"]) for t in before}
+    tmp = path + ".trimmed"
+    try:
+        mp4_trim_head(path, plan, dest=tmp)
+        tables = mp4_tables(tmp)
+        bad = verify_trim(tables, plan, n_before)
+        if bad:
+            raise Fail("o arquivo aparado não passou na conferência (" + "; ".join(bad) + ")")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    vt = next(t for t in tables if t["handler"] == "vide")
+    parts = []
+    vd = plan["dropped"].get(vt["id"], 0)
+    if vd:
+        parts.append(f"{vd} quadro(s) de vídeo antes do primeiro IRAP")
+    at = next((t for t in tables if t["handler"] == "soun"), None)
+    if at is not None and plan["a_rap"] is not None and plan["a_rap"] > 1e-3:
+        parts.append(f"áudio sem ponto de acesso até {plan['a_rap']:.2f} s")
+    elif at is not None and at["id"] in plan["dropped"]:
+        parts.append(f"{plan['dropped'][at['id']]} amostra(s) de áudio")
+    plan["text"] = f"{plan['t0']:.2f} s aparados ({'; '.join(parts) or 'início sem casamento'})"
+    return plan
 
 
 def unwrap_index(es) -> int:
@@ -6214,16 +6508,28 @@ def cmd_dash_capture(a):
     rt = retime_mp4_tracks(str(tmp_out), {1: (list(timing_d), list(timing_p))}, origin)
     if rt.get(1) != "ok":
         note(f"Real PTS timing not applied ({rt.get(1, 'no video track')}): the MP4 keeps a constant {fps} fps.")
+    sync_msg = validate_dash_sync(tmp_out, (st["first_aud_sec"] - origin)) if st["has_audio"] else None
+    lead = None
+    if not getattr(a, "keep_lead_in", False):
+        post_set("Trimming the start that does not match")
+        try:
+            lead = trim_lead_in(str(tmp_out))
+        except Exception as e_:
+            note(f"Não consegui aparar o início sem casamento ({type(e_).__name__}: {e_}); o MP4 foi gravado inteiro e o reencode pode "
+                 "sair dessincronizado (corte o início do arquivo).")
+        if lead:
+            clog("INFO", f"Start trimmed so that video, audio and subtitles begin together: {lead['text']}")
+            sync_msg = None
     final_mp4.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(tmp_out), str(final_mp4))
     size = final_mp4.stat().st_size
     if sub_srt is not None and getattr(a, "subtitle_sidecar", False):
-        clog("INFO", f"Subtitles saved next to the video: {sidecar_srt(final_mp4, sub_cues, lg).name}")
-    if st["has_audio"]:
-        sync_msg = validate_dash_sync(final_mp4, (st["first_aud_sec"] - origin))
+        side = [(max(0.0, x - lead["t0"]), y - lead["t0"], t_) for x, y, t_ in sub_cues if y - lead["t0"] > 0] if lead else sub_cues
+        clog("INFO", f"Subtitles saved next to the video: {sidecar_srt(final_mp4, side, lg).name}")
+    if sync_msg:
         if "AVISO CRÍTICO" in sync_msg:
             clog("ERROR", sync_msg)
-            notes.append(sync_msg)
+            note(sync_msg)
         else:
             clog("INFO", sync_msg)
     step("package", "done", f"{final_mp4.name} · {dash_fmt_size(size)}")
@@ -6236,6 +6542,8 @@ def cmd_dash_capture(a):
 
     rows = [["Frames", str(merger.written)], ["Frame rate", f"{fps} fps"], ["LCEVC", f"{merger.paired}/{merger.written}"],
             ["Audio", "yes" if st["has_audio"] else "no"], ["Audio delay", f"{delay_ms} ms"]]
+    if lead:
+        rows.append(["Trimmed start", lead["text"]])
     if want_subs:
         kinds = ([f"tx3g, {len(sub_cues)} legendas"] if sub_srt is not None else []) + ([f"stpp, {sub_info['kept']} segmentos"] if sub_mp4 is not None else [])
         rows.append(["Subtitles", f"{sst['meta'].get('lang') or '?'} ({'; '.join(kinds)})" if kinds else "none"])
@@ -7516,6 +7824,7 @@ def find_programs_name(filename, keys):
     return any(low.startswith(n.lower()) for k in keys for n in TOOL_DEFS[k]["names"])
 
 
+# BUILD-REMOVE-START-ADB
 # ──────────────────────────── Acesso via ADB (fora das compilações) ────────────────────────────
 ADB_API_PORT = 44642
 PLATFORM_TOOLS_URL = "https://developer.android.com/tools/releases/platform-tools"
@@ -7783,16 +8092,13 @@ def cmd_adb_access(a):
             elif media != last_media:
                 try:
                     port, url = media_local_url(media)
-                    local_port = getattr(a, "media_port", 0) or port
-                    if made["media"] and made["media"] != local_port and made["media"] != a.api_port:
+                    if made["media"] and made["media"] != port and made["media"] != a.api_port:
                         unforward(made["media"])
-                    forward(local_port, port)
-                    made["media"] = local_port
-                    if local_port != port:
-                        url = re.sub(r":\d+", f":{local_port}", url, count=1)
-                    state.update(media_port=local_port, local_url=url, changed=last_media is not None)
+                    forward(port, port)
+                    made["media"] = port
+                    state.update(media_port=port, local_url=url, changed=last_media is not None)
                     last_media = media
-                    say(f"Mídia disponível localmente em: {url}" + (f" (remota: {port})" if local_port != port else ""), "ok")
+                    say(f"Mídia disponível localmente em: {url}", "ok")
                 except Fail as e:
                     state["error"] = str(e)
                     log(f"ERRO ao fazer forward da mídia: {e}")
@@ -7825,6 +8131,7 @@ def cmd_adb_access(a):
     rows = [["Aparelho", serial], ["Mídia no aparelho", state["media"] or "—"], ["Endereço local", state["local_url"] or "—"]]
     ev(type="result", out=state["local_url"], outputs=[], notes=NOTES, rows=rows, adb={k: state[k] for k in ("serial", "media", "local_url", "media_port")})
     return 0
+# BUILD-REMOVE-END-ADB
 
 
 def cmd_sdr(a):
@@ -8013,6 +8320,7 @@ def build_parser():
     s_dash.add_argument("--subtitle-format", choices=("tx3g", "stpp", "both"), default="tx3g",
                         help="how --subtitles are stored: tx3g (mov_text; read by ffmpeg, VLC, mpv, QuickTime, most TVs and media servers; default), "
                              "stpp (the original TTML, which only DASH players and GPAC read) or both")
+    s_dash.add_argument("--keep-lead-in", action="store_true", help="advanced: keep the start of the capture that has no decodable video/audio (by default it is trimmed automatically so all tracks start together)")
     s_dash.add_argument("--subtitle-sidecar", action="store_true", help="also write the subtitles as <video>.<lang>.srt next to the MP4 (tx3g/both only)")
     s_dash.add_argument("--max-errors", type=int, default=150, metavar="N",
                         help="stop (and package) after N consecutive manifest failures; 0 = never (default: 150)")
@@ -8180,11 +8488,11 @@ def build_parser():
     s_ft.add_argument("--no-color", action="store_true")
     s_ft.add_argument("--ascii", action="store_true")
 
+    # BUILD-REMOVE-START-ADB
     s_adb = sub.add_parser("adb-access", help="connect to a TV 3.0 receiver by adb, forward its media port and report the stream address (source only)")
     s_adb.add_argument("device", help="IP (or IP:port) of the device, or the adb serial of a USB one")
     s_adb.add_argument("--adb", default="", metavar="PATH", help="adb executable (default: PATH, Android SDK or ./platform-tools)")
     s_adb.add_argument("--api-port", type=int, default=ADB_API_PORT, help=f"port of the media-player API on the device (default {ADB_API_PORT})")
-    s_adb.add_argument("--media-port", type=int, default=0, metavar="PORT", help="fixed local port for the media stream (0 = same as device)")
     s_adb.add_argument("--player-id", default="1", help="media player id (default 1)")
     s_adb.add_argument("--watch", action="store_true", help="keep checking and redo the forward whenever currentMedia changes")
     s_adb.add_argument("--interval", type=float, default=5.0, metavar="SEC", help="seconds between checks with --watch (default 5)")
@@ -8196,6 +8504,7 @@ def build_parser():
     s_adb.add_argument("-v", "--verbose", action="store_true")
     s_adb.add_argument("--no-color", action="store_true")
     s_adb.add_argument("--ascii", action="store_true")
+    # BUILD-REMOVE-END-ADB
 
     s_desc = sub.add_parser("describe", help="print the capabilities of this script as JSON (commands, options, tools, formats, layouts)")
     s_desc.add_argument("--no-color", action="store_true", help=argparse.SUPPRESS)
@@ -8478,7 +8787,9 @@ def main(argv=None):
                 "mp4-cut": cmd_mp4_cut, "dash-capture": cmd_dash_capture, "doctor": cmd_doctor, "check-update": cmd_check_update,
                 "transcode": cmd_transcode, "frame": cmd_frame, "sdr": cmd_sdr,
                 "preview": cmd_preview, "play": cmd_play, "fetch-tool": cmd_fetch_tool, "dash-info": cmd_dash_info}
+    # BUILD-REMOVE-START-ADB
     handlers["adb-access"] = cmd_adb_access
+    # BUILD-REMOVE-END-ADB
     try:
         return handlers[args.cmd](args) or 0
     except Fail as e:
