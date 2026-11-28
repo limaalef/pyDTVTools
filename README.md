@@ -415,7 +415,7 @@ Eles **não estão incluídos**. Eles podem ser disponibilizados para utilizaç�
 3. `PATH`, caminho salvo como variável do ambiente;
 4. a pasta `tools/` ao lado do script (e suas subpastas diretas)
 
-## Interface gráfica e protocolo para máquinas
+## Protocolo para máquinas na criação da interfáce gráfica
 
 A pasta `gui/` tem uma interface desktop nativa (Qt 6 / PySide6) que executa estes mesmos comandos. Quando uma fila de tarefas termina (com sucesso,
 com erro ou interrompida), ela mostra um **aviso nativo do sistema** (central de notificações do Windows, Central de Notificações do macOS ou o
