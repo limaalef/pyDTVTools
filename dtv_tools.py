@@ -44,7 +44,7 @@ from pathlib import Path
 __version__ = "1.5.0"
 PROTOCOL_VERSION = 2
 # What a controlling program (the GUI) may rely on; listed by `describe`, `doctor` and the `hello` event.
-FEATURES = ("json", "control", "begin", "stage-progress", "describe", "log-events", "isolation", "update-check", "dash-live", "preview", "frame-preview", "fetch-tool")
+FEATURES = ("json", "control", "begin", "stage-progress", "describe", "log-events", "isolation", "update-check", "dash-live", "preview", "frame-preview", "fetch-tool", "recover")
 NOWIN = {"creationflags": 0x08000000} if os.name == "nt" else {}
 PJ = False          # machine mode: --json (protocol v2) or the legacy --progress-json
 JSONL = False       # --json: stdout carries ONLY one JSON object per line
@@ -6031,6 +6031,137 @@ def validate_dash_sync(mp4_path, expected_delay_s):
         return f"Erro ao validar sincronismo: {e}"
 
 
+JOURNAL_NAME, TIMING_NAME = "capture.json", "_timing.f64"
+
+
+class CaptureJournal:
+    """
+    What `recover` needs to finish a capture that was interrupted: capture.json (state, clocks, options, subtitle segments) and
+    _timing.f64 (one little-endian (dts, pts) pair of doubles, in seconds, per video frame, in file order), both in the temporary folder.
+    """
+
+    def __init__(self, work_dir, **init):
+        self.path = Path(work_dir) / JOURNAL_NAME
+        self.data = {"format": 1, "layout": "dash-capture", "tool_version": __version__, "state": "capturing", "started": time.time()}
+        self.data.update(init)
+        self.save()
+
+    def save(self):
+        try:
+            tmp = self.path.with_name(self.path.name + ".part")
+            tmp.write_text(json.dumps(self.data, ensure_ascii=False, default=str), encoding="utf-8")
+            os.replace(tmp, self.path)
+        except OSError:
+            pass                                    # the journal is a safety net: never stop the capture because of it
+
+    def update(self, **kw):
+        if any(self.data.get(k) != v for k, v in kw.items()):
+            self.data.update(kw)
+            self.save()
+
+
+def dash_package(*, mp4box, work_dir, temp_vvc, temp_aud, timing_d, timing_p, frames, has_audio, first_aud_sec, sst, want_subs, sub_fmt,
+                 sidecar, keep_lead_in, final_mp4, fps_hint, clog, post_set, stop_live=lambda: None):
+    """
+    Last stage of the DASH capture (also used by `recover`): subtitles -> MP4Box (video + audio + subtitles) -> real PTS timing ->
+    sync check -> trim of the unmatched start -> move to `final_mp4`. timing_d/timing_p are in seconds (empty = no journal: constant fps_hint).
+    """
+    st = {"has_audio": has_audio, "first_aud_sec": first_aud_sec}
+    fps = dash_fps(list(timing_p), 1) if timing_p else fps_hint   # timing_p is already in seconds
+    origin = min(timing_p) if timing_p else None        # None: folder without the timing journal (old captures)
+    sub_info, sub_mp4, sub_srt, sub_cues = None, None, None, []
+    if want_subs and sst["init"] and sst["files"] and origin is not None:
+        end_sec = max(timing_p) + 1.0 / max(fps, 1.0)
+        sub_ts = sst["ts"] or sst["meta"]["timescale"]
+        if sub_fmt in ("tx3g", "both"):
+            try:
+                docs = []
+                for k_, pth in sorted(sst["files"].items()):
+                    with open(pth, "rb") as f_:
+                        docs += [(t_ / sub_ts, du_ / sub_ts, pl.decode("utf-8", "replace")) for t_, du_, pl in m4s_samples(f_.read())]
+                cues, mode = ttml_docs_to_cues(docs)
+                sub_cues = [(max(0.0, x - origin), y - origin, t_) for x, y, t_ in cues if y - origin > 0 and x - origin < end_sec]
+                if sub_cues:
+                    sub_srt = work_dir / "subtitles.srt"
+                    sub_srt.write_text(srt_text(sub_cues), encoding="utf-8")
+                    clog("INFO", f"Subtitles: {len(sub_cues)} cues converted to tx3g (times {mode})")
+                else:
+                    note("A legenda não tem nenhum texto no trecho gravado (os documentos TTML estão vazios).")
+            except Exception as e_:
+                note(f"Não consegui converter a legenda TTML ({type(e_).__name__}: {e_}); gravando o stpp original.")
+                sub_fmt = "stpp"
+        if sub_fmt in ("stpp", "both"):
+            sub_mp4 = work_dir / "subtitles.mp4"
+            sub_info = build_subtitle_mp4(sst["init"], [(k, pth, sst["dur"][k]) for k, pth in sst["files"].items()], sub_ts, origin, end_sec, sub_mp4)
+            if not sub_info["kept"]:
+                sub_mp4 = None
+            elif sub_info["first_gap"] > 0.5:
+                note(f"A primeira legenda começa {sub_info['first_gap']:.1f} s antes do vídeo e foi alinhada ao início dele.")
+    elif want_subs and sst["found"] and origin is None:
+        note("Pasta sem o diário de tempos: a legenda não pôde ser alinhada ao vídeo e ficou de fora.")
+    elif want_subs and sst["found"]:
+        note("Nenhum segmento de legenda foi baixado; o MP4 sai sem legenda.")
+    box = MP4BoxJob(temp_vvc)
+    cmd = [mp4box, "-add", f"{box.inp(temp_vvc)}:fps={fps}#video:id=1"]
+    delay_ms = 0
+    if st["has_audio"]:
+        delay_ms = av_delay_ms(st["first_aud_sec"], origin) if origin is not None and st["first_aud_sec"] is not None else 0
+        cmd += ["-add", f"{box.inp(temp_aud)}{':delay=' + str(delay_ms) if delay_ms else ''}#audio:id=2"]
+    lg = lang3(sst["meta"].get("lang")) if want_subs and sst["meta"] else ""
+    if sub_srt is not None:                                         # tx3g first: it is the one players pick by default
+        cmd += ["-add", f"{box.inp(sub_srt)}{':lang=' + lg if lg else ''}:hdlr=sbtl"]
+    if sub_mp4 is not None:
+        cmd += ["-add", f"{box.inp(sub_mp4)}{':lang=' + lg if lg else ''}"]
+    tmp_out = work_dir / "capture_out.mp4"
+    cmd += ["-new", box.out(tmp_out)]
+    clog("INFO", f"Packaging the final MP4 ({frames} frames, {fps} fps)...")
+    try:
+        post_set("Packaging MP4 (MP4Box)", 0.0)
+        box.run(cmd, "package", lambda f, d: (progress("package", f, d), post_set("Packaging MP4 (MP4Box)", f)))
+    except Fail:
+        box.close()
+        stop_live()
+        step("package", "error", "MP4Box failed")
+        clog("WARN", f"Temporary files kept in: {work_dir}")
+        raise
+    box.close()
+    post_set("Applying the real PTS timing")
+    if timing_p:
+        rt = retime_mp4_tracks(str(tmp_out), {1: (list(timing_d), list(timing_p))}, origin)
+        if rt.get(1) != "ok":
+            note(f"Real PTS timing not applied ({rt.get(1, 'no video track')}): the MP4 keeps a constant {fps} fps.")
+    else:
+        note(f"Sem os tempos reais dos quadros: o MP4 usa taxa constante de {fps} fps.")
+    sync_msg = validate_dash_sync(tmp_out, (st["first_aud_sec"] - origin)) if st["has_audio"] and origin is not None and st["first_aud_sec"] is not None else None
+    lead = None
+    if not keep_lead_in:
+        post_set("Trimming the start that does not match")
+        try:
+            lead = trim_lead_in(str(tmp_out))
+        except Exception as e_:
+            note(f"Não consegui aparar o início sem casamento ({type(e_).__name__}: {e_}); o MP4 foi gravado inteiro e o reencode pode "
+                 "sair dessincronizado (corte o início do arquivo).")
+        if lead:
+            clog("INFO", f"Start trimmed so that video, audio and subtitles begin together: {lead['text']}")
+            sync_msg = None
+    final_mp4.parent.mkdir(parents=True, exist_ok=True)
+    shutil.move(str(tmp_out), str(final_mp4))
+    size = final_mp4.stat().st_size
+    if sub_srt is not None and sidecar:
+        side = [(max(0.0, x - lead["t0"]), y - lead["t0"], t_) for x, y, t_ in sub_cues if y - lead["t0"] > 0] if lead else sub_cues
+        clog("INFO", f"Subtitles saved next to the video: {sidecar_srt(final_mp4, side, lg).name}")
+    if sync_msg:
+        if "AVISO CRÍTICO" in sync_msg:
+            clog("ERROR", sync_msg)
+            note(sync_msg)
+        else:
+            clog("INFO", sync_msg)
+    step("package", "done", f"{final_mp4.name} · {dash_fmt_size(size)}")
+    progress("package", 1, force=True)
+    return {"final_mp4": final_mp4, "size": size, "fps": fps, "delay_ms": delay_ms, "lead": lead, "lg": lg, "sub_cues": sub_cues,
+            "sub_srt": sub_srt, "sub_mp4": sub_mp4, "sub_info": sub_info}
+
+
 def cmd_dash_capture(a):
     try:
         import requests
@@ -6094,6 +6225,10 @@ def cmd_dash_capture(a):
         safe_rmtree(work_dir)
     make_tmp_dir(work_dir)
     temp_vvc, temp_aud = work_dir / "_realtime_merged.vvc", work_dir / "_realtime_audio.mhas"
+    journal = CaptureJournal(work_dir, mpd_url=a.mpd_url, name=name, out_mp4=str(out_mp4), want_subs=want_subs,
+                             subtitle_format=getattr(a, "subtitle_format", "tx3g"), subtitle_sidecar=bool(getattr(a, "subtitle_sidecar", False)),
+                             keep_lead_in=bool(getattr(a, "keep_lead_in", False)), overwrite=bool(a.overwrite), vvc_ts=90000,
+                             first_vvc_sec=None, first_aud_sec=None, has_audio=False, subtitle=None)
     ev(type="plan", out=str(out_mp4), outs=[str(out_mp4)])
 
     clog("INFO", RESPONSIBLE_USE)
@@ -6136,6 +6271,7 @@ def cmd_dash_capture(a):
 
     f_vvc = open(temp_vvc, "wb")
     f_aud = open(temp_aud, "wb")
+    f_tim = open(work_dir / TIMING_NAME, "wb")
     v_ts_holder = {"ts": 90000}
 
     def write_frame(pts, dts, au):
@@ -6143,9 +6279,11 @@ def cmd_dash_capture(a):
         ts_ = v_ts_holder["ts"]
         timing_d.append(dts / ts_)
         timing_p.append(pts / ts_)
+        f_tim.write(struct.pack("<dd", dts / ts_, pts / ts_))
 
     def on_start(pts, dts):
         st["first_vvc_sec"] = pts / v_ts_holder["ts"]
+        journal.update(first_vvc_sec=st["first_vvc_sec"], vvc_ts=v_ts_holder["ts"])
         clog("INFO", f"4K start (VVC IRAP + LCEVC) locked at t={st['first_vvc_sec']:.3f}s")
 
     merger = LcevcMerger(write_frame, on_start)
@@ -6323,6 +6461,7 @@ def cmd_dash_capture(a):
                             aud_wait.append((pts / a_ts, apay))
                 # 4. pair VVC + LCEVC (ordered)
                 merger.pump()
+                f_tim.flush()                       # the timing goes to disk BEFORE the video: after a crash it is never behind the frames
                 f_vvc.flush()
                 if st["first_vvc_sec"] is not None and aud_wait:
                     for a_sec, apay in aud_wait:
@@ -6334,6 +6473,7 @@ def cmd_dash_capture(a):
                             st_audio["expected_sec"] = a_sec
                             clog("INFO", f"Audio synced to the first 4K frame (offset: {round((a_sec - st['first_vvc_sec']) * 1000):+d} ms)")
                             st["has_audio"] = True
+                            journal.update(first_aud_sec=a_sec, has_audio=True)
                         
                         # ESTRATÉGIA: Padding Dinâmico para cobrir perdas de rede
                         if st_audio["expected_sec"] is not None:
@@ -6381,6 +6521,8 @@ def cmd_dash_capture(a):
                                 if nb:
                                     sst["files"][seg_key] = seg_path
                                     sst["dur"][seg_key] = dur
+                                    journal.update(subtitle={"init": str(sst["init"]), "ts": sst["ts"], "meta": sst["meta"],
+                                                             "files": [[k_, str(p_), sst["dur"][k_]] for k_, p_ in sorted(sst["files"].items())]})
                                 else:
                                     now_ = time.time()
                                     if now_ - sst["first_fail"].setdefault(seg_key, now_) > SEG_RETRY_SECONDS:
@@ -6419,6 +6561,7 @@ def cmd_dash_capture(a):
         merger.pump(final=True)
         f_vvc.close()
         f_aud.close()
+        f_tim.close()
 
     if st["stop_reason"] == "errors":
         note("The capture stopped because of repeated failures; what was captured so far is packaged.")
@@ -6444,96 +6587,16 @@ def cmd_dash_capture(a):
 
     # ---- package
     step("package", "running")
-    fps = dash_fps(list(timing_p), 1)   # timing_p is already in seconds
+    journal.update(state="packaging")
     final_mp4 = unique_path(out_mp4, a.overwrite)
     if final_mp4 != out_mp4:
         note(f"{out_mp4.name} appeared during the capture; saving as {final_mp4.name}.")
-    origin = min(timing_p)
-    sub_info, sub_mp4, sub_srt, sub_cues = None, None, None, []
-    sub_fmt = getattr(a, "subtitle_format", "tx3g")
-    if want_subs and sst["init"] and sst["files"]:
-        end_sec = max(timing_p) + 1.0 / max(fps, 1.0)
-        sub_ts = sst["ts"] or sst["meta"]["timescale"]
-        if sub_fmt in ("tx3g", "both"):
-            try:
-                docs = []
-                for k_, pth in sorted(sst["files"].items()):
-                    with open(pth, "rb") as f_:
-                        docs += [(t_ / sub_ts, du_ / sub_ts, pl.decode("utf-8", "replace")) for t_, du_, pl in m4s_samples(f_.read())]
-                cues, mode = ttml_docs_to_cues(docs)
-                sub_cues = [(max(0.0, x - origin), y - origin, t_) for x, y, t_ in cues if y - origin > 0 and x - origin < end_sec]
-                if sub_cues:
-                    sub_srt = work_dir / "subtitles.srt"
-                    sub_srt.write_text(srt_text(sub_cues), encoding="utf-8")
-                    clog("INFO", f"Subtitles: {len(sub_cues)} cues converted to tx3g (times {mode})")
-                else:
-                    note("A legenda não tem nenhum texto no trecho gravado (os documentos TTML estão vazios).")
-            except Exception as e_:
-                note(f"Não consegui converter a legenda TTML ({type(e_).__name__}: {e_}); gravando o stpp original.")
-                sub_fmt = "stpp"
-        if sub_fmt in ("stpp", "both"):
-            sub_mp4 = work_dir / "subtitles.mp4"
-            sub_info = build_subtitle_mp4(sst["init"], [(k, pth, sst["dur"][k]) for k, pth in sst["files"].items()], sub_ts, origin, end_sec, sub_mp4)
-            if not sub_info["kept"]:
-                sub_mp4 = None
-            elif sub_info["first_gap"] > 0.5:
-                note(f"A primeira legenda começa {sub_info['first_gap']:.1f} s antes do vídeo e foi alinhada ao início dele.")
-    elif want_subs and sst["found"]:
-        note("Nenhum segmento de legenda foi baixado; o MP4 sai sem legenda.")
-    box = MP4BoxJob(temp_vvc)
-    cmd = [mp4box, "-add", f"{box.inp(temp_vvc)}:fps={fps}#video:id=1"]
-    delay_ms = 0
-    if st["has_audio"]:
-        delay_ms = av_delay_ms(st["first_aud_sec"], origin)
-        cmd += ["-add", f"{box.inp(temp_aud)}{':delay=' + str(delay_ms) if delay_ms else ''}#audio:id=2"]
-    lg = lang3(sst["meta"].get("lang")) if want_subs and sst["meta"] else ""
-    if sub_srt is not None:                                         # tx3g first: it is the one players pick by default
-        cmd += ["-add", f"{box.inp(sub_srt)}{':lang=' + lg if lg else ''}:hdlr=sbtl"]
-    if sub_mp4 is not None:
-        cmd += ["-add", f"{box.inp(sub_mp4)}{':lang=' + lg if lg else ''}"]
-    tmp_out = work_dir / "capture_out.mp4"
-    cmd += ["-new", box.out(tmp_out)]
-    clog("INFO", f"Packaging the final MP4 ({merger.written} frames, {fps} fps)...")
-    try:
-        post_set("Packaging MP4 (MP4Box)", 0.0)
-        box.run(cmd, "package", lambda f, d: (progress("package", f, d), post_set("Packaging MP4 (MP4Box)", f)))
-    except Fail:
-        box.close()
-        stop_live()
-        step("package", "error", "MP4Box failed")
-        clog("WARN", f"Temporary files kept in: {work_dir}")
-        raise
-    box.close()
-    post_set("Applying the real PTS timing")
-    rt = retime_mp4_tracks(str(tmp_out), {1: (list(timing_d), list(timing_p))}, origin)
-    if rt.get(1) != "ok":
-        note(f"Real PTS timing not applied ({rt.get(1, 'no video track')}): the MP4 keeps a constant {fps} fps.")
-    sync_msg = validate_dash_sync(tmp_out, (st["first_aud_sec"] - origin)) if st["has_audio"] else None
-    lead = None
-    if not getattr(a, "keep_lead_in", False):
-        post_set("Trimming the start that does not match")
-        try:
-            lead = trim_lead_in(str(tmp_out))
-        except Exception as e_:
-            note(f"Não consegui aparar o início sem casamento ({type(e_).__name__}: {e_}); o MP4 foi gravado inteiro e o reencode pode "
-                 "sair dessincronizado (corte o início do arquivo).")
-        if lead:
-            clog("INFO", f"Start trimmed so that video, audio and subtitles begin together: {lead['text']}")
-            sync_msg = None
-    final_mp4.parent.mkdir(parents=True, exist_ok=True)
-    shutil.move(str(tmp_out), str(final_mp4))
-    size = final_mp4.stat().st_size
-    if sub_srt is not None and getattr(a, "subtitle_sidecar", False):
-        side = [(max(0.0, x - lead["t0"]), y - lead["t0"], t_) for x, y, t_ in sub_cues if y - lead["t0"] > 0] if lead else sub_cues
-        clog("INFO", f"Subtitles saved next to the video: {sidecar_srt(final_mp4, side, lg).name}")
-    if sync_msg:
-        if "AVISO CRÍTICO" in sync_msg:
-            clog("ERROR", sync_msg)
-            note(sync_msg)
-        else:
-            clog("INFO", sync_msg)
-    step("package", "done", f"{final_mp4.name} · {dash_fmt_size(size)}")
-    progress("package", 1, force=True)
+    pk = dash_package(mp4box=mp4box, work_dir=work_dir, temp_vvc=temp_vvc, temp_aud=temp_aud, timing_d=timing_d, timing_p=timing_p,
+                      frames=merger.written, has_audio=st["has_audio"], first_aud_sec=st["first_aud_sec"], sst=sst, want_subs=want_subs,
+                      sub_fmt=getattr(a, "subtitle_format", "tx3g"), sidecar=getattr(a, "subtitle_sidecar", False),
+                      keep_lead_in=getattr(a, "keep_lead_in", False), final_mp4=final_mp4, fps_hint=59.94, clog=clog, post_set=post_set, stop_live=stop_live)
+    final_mp4, size, fps, delay_ms, lead = pk["final_mp4"], pk["size"], pk["fps"], pk["delay_ms"], pk["lead"]
+    lg, sub_cues, sub_srt, sub_mp4, sub_info = pk["lg"], pk["sub_cues"], pk["sub_srt"], pk["sub_mp4"], pk["sub_info"]
 
     step("verify", "running")
     post_set("Verifying the LCEVC enhancement (ffmpeg)")
@@ -6552,6 +6615,7 @@ def cmd_dash_capture(a):
     ev(type="result", out=str(final_mp4), outputs=[{"kind": "capture", "title": "capture (VVC + SEI LCEVC" + (" + MPEG-H)" if st["has_audio"] else ")"),
                                                     "path": str(final_mp4), "size": size}],
        notes=NOTES, rows=rows)
+    journal.update(state="done", final=str(final_mp4))
     if keep_tmp:
         clog("INFO", f"Temporary files kept in: {work_dir}")
     else:
@@ -7458,6 +7522,190 @@ def cmd_frame_preview(a):
     return 0
 
 
+# ──────────────────────────── recover (finish an interrupted recording) ────────────────────────────
+# Each folder organisation is a "layout": a function that looks at a folder and, if it recognises it, returns what is there. The recovery
+# tries them in order, so a new organisation is supported by registering one more function with @recover_layout (nothing else changes).
+RECOVER_LAYOUTS: list = []
+
+
+def recover_layout(layout_id, label):
+    def deco(fn):
+        RECOVER_LAYOUTS.append((layout_id, label, fn))
+        return fn
+    return deco
+
+
+def _find_in(folder, raw):
+    """A path written in the journal, even if the folder was moved since: the same file name inside the folder."""
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.is_file():
+        return p
+    q = Path(folder) / p.name
+    if q.is_file():
+        return q
+    return next(iter(Path(folder).rglob(p.name)), None)
+
+
+def read_timing(path):
+    """_timing.f64 -> ([dts], [pts]) in seconds."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        return [], []
+    n = len(raw) // 16
+    vals = struct.unpack(f"<{2 * n}d", raw[:n * 16]) if n else ()
+    return list(vals[0::2]), list(vals[1::2])
+
+
+@recover_layout("dash-capture", "Captura DASH - DTV Tools")
+def _recover_dash_capture(folder):
+    vvc = folder / "_realtime_merged.vvc"
+    ready = folder / "capture_out.mp4"
+    if not (vvc.is_file() and vvc.stat().st_size > 0):
+        if ready.is_file() and ready.stat().st_size > 0 and (folder / JOURNAL_NAME).is_file():
+            vvc = None                                  # the MP4 was already built: only the last steps are missing
+        else:
+            return None
+    notes = []
+    j = {}
+    jp = folder / JOURNAL_NAME
+    if jp.is_file():
+        try:
+            j = json.loads(jp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            notes.append("O diário da captura (capture.json) está ilegível; usei só os arquivos de mídia.")
+    aud = folder / "_realtime_audio.mhas"
+    aud = aud if aud.is_file() and aud.stat().st_size > 0 else None
+    td, tp = read_timing(folder / TIMING_NAME)
+    sst = {"init": None, "ts": 0, "meta": None, "files": {}, "dur": {}, "found": False}
+    sj = j.get("subtitle")
+    if sj:
+        init = _find_in(folder, sj.get("init"))
+        files = [(k, _find_in(folder, p_), d) for k, p_, d in sj.get("files", [])]
+        files = [(k, p_, d) for k, p_, d in files if p_]
+        if init and files:
+            sst.update(init=init, ts=sj.get("ts") or 0, meta=sj.get("meta"), found=True)
+            for k, p_, d in files:
+                sst["files"][k], sst["dur"][k] = p_, d
+    if not j:
+        notes.append("Pasta de uma versão anterior, sem o diário de tempos: o MP4 sai com taxa de quadros constante (59,94 fps por padrão; "
+                     "use --fps se for outra), sem o atraso do áudio e sem legenda.")
+    elif not tp and vvc is not None:
+        notes.append("O diário não tem os tempos dos quadros (a captura caiu logo no início?): o MP4 sai com taxa constante.")
+    name = j.get("name") or re.sub(r"_tmp$", "", folder.name)
+    out = Path(j["out_mp4"]) if j.get("out_mp4") else folder.parent / f"{name}.mp4"
+    if not out.parent.is_dir():
+        out = folder.parent / f"{name}.mp4"
+    frames = len(tp) if tp else None
+    dur = (max(tp) - min(tp)) if len(tp) > 1 else None
+    return {"folder": folder, "video": vvc, "audio": aud, "ready_mp4": ready if ready.is_file() else None, "timing_d": td, "timing_p": tp,
+            "frames": frames, "duration": dur, "has_audio": bool(aud),
+            "first_aud_sec": j.get("first_aud_sec"), "subtitles": sst, "want_subs": bool(sst["found"]), "sub_fmt": j.get("subtitle_format", "tx3g"),
+            "sidecar": bool(j.get("subtitle_sidecar")), "keep_lead_in": bool(j.get("keep_lead_in")), "name": name, "out": out,
+            "state": j.get("state", "desconhecido"), "mpd_url": j.get("mpd_url", ""), "notes": notes}
+
+
+def recover_probe(folder):
+    folder = Path(folder).resolve()
+    if not folder.is_dir():
+        raise Fail(f"Pasta não encontrada: {folder}")
+    for layout_id, label, fn in RECOVER_LAYOUTS:
+        src = fn(folder)
+        if src:
+            src["layout"], src["layout_label"] = layout_id, label
+            return src
+    raise Fail("Não reconheci a organização desta pasta. Formatos aceitos: " + "; ".join(lb for _, lb, _ in RECOVER_LAYOUTS) + ".")
+
+
+def _fmt_dur(sec):
+    if sec is None:
+        return "—"
+    m, s_ = divmod(int(round(sec)), 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s_:02d}"
+
+
+def cmd_recover(a):
+    """Finishes the MP4 of a recording that was interrupted, from the files it left in its temporary folder."""
+    set_steps([("scan", "Analisar a pasta"), ("package", "Empacotar o MP4 (MP4Box)"), ("verify", "Verificar o LCEVC")])
+    set_stages({"scan": 5, "package": 85, "verify": 10})
+    step("scan", "running")
+    src = recover_probe(a.folder)
+    for n_ in src["notes"]:
+        note(n_)
+    vsize = src["video"].stat().st_size if src["video"] else 0
+    desc = [["Pasta", str(src["folder"])], ["Formato", src["layout_label"]], ["Estado da gravação", src["state"]],
+            ["Quadros", str(src["frames"]) if src["frames"] else "não registrado"], ["Duração", _fmt_dur(src["duration"])],
+            ["Vídeo", human(vsize) if vsize else "já empacotado"], ["Áudio", human(src["audio"].stat().st_size) if src["audio"] else "não há"],
+            ["Legenda", f"{len(src['subtitles']['files'])} segmentos" if src["subtitles"]["found"] else "não há"]]
+    out = Path(a.output).resolve() if a.output else src["out"]
+    desc.append(["Arquivo final", str(out)])
+    step("scan", "done", src["layout_label"])
+    if a.scan:
+        info = {"kind": "recover-scan", "title": "Pasta analisada", "path": str(src["folder"]), "size": vsize, "layout": src["layout"], "layout_label": src["layout_label"],
+                "frames": src["frames"] or 0, "duration": src["duration"] or 0, "audio": bool(src["audio"]), "subtitles": bool(src["subtitles"]["found"]),
+                "state": src["state"], "out": str(out), "has_timing": bool(src["timing_p"])}
+        ev(type="result", out=str(src["folder"]), outputs=[info], notes=NOTES, rows=desc)
+        return 0
+    mp4box = find_mp4box(a.mp4box)
+    ffmpeg_bin = optional_tool("ffmpeg", a.ffmpeg)
+    final = unique_path(out, a.overwrite)
+    if final != out:
+        note(f"{out.name} já existe; salvando como {final.name}.")
+    final.parent.mkdir(parents=True, exist_ok=True)
+    work = src["folder"]
+    level = 4 if VERBOSE else 3
+
+    def clog(lv, msg):
+        if DASH_LOG_LEVELS[lv] <= level:
+            say(msg, {"WARN": "warn", "ERROR": "err"}.get(lv, ""))
+
+    def post_set(label, frac=None, detail=""):
+        ev(type="live", phase="post", label=label, frac=frac if frac is not None else -1, detail=detail)
+
+    step("package", "running")
+    if src["video"] is None:
+        ready = work / "capture_out.mp4"
+        post_set("Finalizando o MP4 já montado")
+        lead = None
+        if not a.keep_lead_in and not src["keep_lead_in"]:
+            try:
+                lead = trim_lead_in(str(ready))
+            except Exception as e_:
+                note(f"Não consegui aparar o início sem casamento ({type(e_).__name__}: {e_}); o MP4 ficou inteiro.")
+        shutil.copy2(str(ready), str(final))
+        pk = {"final_mp4": final, "size": final.stat().st_size, "fps": None, "delay_ms": 0, "lead": lead, "sub_cues": [], "sub_srt": None, "sub_mp4": None}
+        step("package", "done", final.name)
+    else:
+        tmp_final = work / "capture_out.mp4"
+        tmp_final.unlink(missing_ok=True)
+        pk = dash_package(mp4box=mp4box, work_dir=work, temp_vvc=src["video"], temp_aud=src["audio"] or work / "_realtime_audio.mhas",
+                          timing_d=src["timing_d"], timing_p=src["timing_p"], frames=src["frames"] or 0, has_audio=src["has_audio"],
+                          first_aud_sec=src["first_aud_sec"], sst=src["subtitles"], want_subs=src["want_subs"], sub_fmt=src["sub_fmt"],
+                          sidecar=src["sidecar"], keep_lead_in=bool(a.keep_lead_in or src["keep_lead_in"]), final_mp4=final,
+                          fps_hint=float(a.fps), clog=clog, post_set=post_set)
+    step("verify", "running")
+    post_set("Verificando o enhancement LCEVC (ffmpeg)")
+    verify = verify_enhancement(ffmpeg_bin, str(final), 300) if ffmpeg_bin else None
+    step("verify", "done" if verify else "skipped", f"{verify[1]}/{verify[0]} quadros com enhancement" if verify else "ignorado")
+    rows = [["Pasta recuperada", str(work)], ["Formato", src["layout_label"]], ["Taxa de quadros", f"{pk['fps']} fps" if pk.get("fps") else "—"],
+            ["Áudio", "sim" if src["has_audio"] or src["video"] is None else "não"], ["Atraso do áudio", f"{pk['delay_ms']} ms"]]
+    if pk["lead"]:
+        rows.append(["Início aparado", pk["lead"]["text"]])
+    if verify:
+        rows.append(["Enhancement", f"{verify[1]}/{verify[0]} quadros"])
+    ev(type="result", out=str(final), outputs=[{"kind": "capture", "title": "gravação recuperada", "path": str(final), "size": pk["size"]}], notes=NOTES, rows=rows)
+    if a.delete_temp:
+        n_files, n_bytes = dir_stats(work)
+        if safe_rmtree(work):
+            clog("INFO", f"Pasta temporária apagada: {work} ({n_files} arquivos, {human(n_bytes)})")
+    else:
+        clog("INFO", f"A pasta temporária foi mantida: {work}")
+    return 0
+
+
 # ──────────────────────────── preview (Cortar MP4) ────────────────────────────
 PREVIEW_TONEMAP = ("zscale=t=linear:npl=100", "format=gbrpf32le", "zscale=p=bt709", "tonemap=tonemap=hable:desat=0",
                    "zscale=t=bt709:m=bt709:r=tv", "format=yuv420p")
@@ -7890,6 +8138,7 @@ def find_programs_name(filename, keys):
     return any(low.startswith(n.lower()) for k in keys for n in TOOL_DEFS[k]["names"])
 
 
+# BUILD-REMOVE-START-ADB
 # ──────────────────────────── Acesso via ADB (fora das compilações) ────────────────────────────
 ADB_API_PORT = 44642
 PLATFORM_TOOLS_URL = "https://developer.android.com/tools/releases/platform-tools"
@@ -8199,6 +8448,7 @@ def cmd_adb_access(a):
     rows = [["Aparelho", serial], ["Mídia no aparelho", state["media"] or "—"], ["Endereço local", state["local_url"] or "—"]]
     ev(type="result", out=state["local_url"], outputs=[], notes=NOTES, rows=rows, adb={k: state[k] for k in ("serial", "media", "local_url", "media_port", "local_port")})
     return 0
+# BUILD-REMOVE-END-ADB
 
 
 def cmd_sdr(a):
@@ -8393,6 +8643,19 @@ def build_parser():
     s_dash.add_argument("--max-errors", type=int, default=150, metavar="N",
                         help="stop (and package) after N consecutive manifest failures; 0 = never (default: 150)")
     s_dash.add_argument("--overwrite", action="store_true")
+    s_rec = sub.add_parser("recover", help="finish the MP4 of a recording that was interrupted, from its temporary folder (the layout is detected)")
+    s_rec.add_argument("folder", help="temporary folder of the recording (e.g. capture_20261128_000302_tmp)")
+    s_rec.add_argument("-o", "--output", default="", help="MP4 to write (default: the one the capture would have written, next to the folder)")
+    s_rec.add_argument("--scan", action="store_true", help="only look at the folder and report what is in it")
+    s_rec.add_argument("--fps", type=float, default=59.94, help="frame rate for folders without the timing journal (default 59.94)")
+    s_rec.add_argument("--keep-lead-in", action="store_true", help="keep the start that has no decodable video/audio (by default it is trimmed)")
+    s_rec.add_argument("--delete-temp", action="store_true", help="delete the temporary folder after a successful recovery (default: keep it)")
+    s_rec.add_argument("--overwrite", action="store_true")
+    tool_flags(s_rec)
+    machine_flags(s_rec)
+    s_rec.add_argument("-v", "--verbose", action="store_true")
+    s_rec.add_argument("--no-color", action="store_true")
+    s_rec.add_argument("--ascii", action="store_true")
     s_info = sub.add_parser("dash-info", help="read a DASH manifest and list its tracks, subtitles included (no media is downloaded)")
     s_info.add_argument("mpd_url", metavar="URL", help="manifest (MPD) URL")
     s_info.add_argument("--header", action="append", metavar="'Name: value'", help="extra HTTP header (repeatable)")
@@ -8572,6 +8835,7 @@ def build_parser():
     s_ft.add_argument("--no-color", action="store_true")
     s_ft.add_argument("--ascii", action="store_true")
 
+    # BUILD-REMOVE-START-ADB
     s_adb = sub.add_parser("adb-access", help="connect to a TV 3.0 receiver by adb, forward its media port and report the stream address (source only)")
     s_adb.add_argument("device", help="IP (or IP:port) of the device, or the adb serial of a USB one")
     s_adb.add_argument("--adb", default="", metavar="PATH", help="adb executable (default: PATH, Android SDK or ./platform-tools)")
@@ -8589,6 +8853,7 @@ def build_parser():
     s_adb.add_argument("-v", "--verbose", action="store_true")
     s_adb.add_argument("--no-color", action="store_true")
     s_adb.add_argument("--ascii", action="store_true")
+    # BUILD-REMOVE-END-ADB
 
     s_desc = sub.add_parser("describe", help="print the capabilities of this script as JSON (commands, options, tools, formats, layouts)")
     s_desc.add_argument("--no-color", action="store_true", help=argparse.SUPPRESS)
@@ -8870,8 +9135,10 @@ def main(argv=None):
     handlers = {"ts-tv3": cmd_ts_tv3, "mpegh-scan": cmd_mpegh_scan, "mpegh-audio": cmd_mpegh_audio,
                 "mp4-cut": cmd_mp4_cut, "dash-capture": cmd_dash_capture, "doctor": cmd_doctor, "check-update": cmd_check_update,
                 "transcode": cmd_transcode, "frame": cmd_frame, "sdr": cmd_sdr,
-                "preview": cmd_preview, "frame-preview": cmd_frame_preview, "play": cmd_play, "fetch-tool": cmd_fetch_tool, "dash-info": cmd_dash_info}
+                "preview": cmd_preview, "frame-preview": cmd_frame_preview, "recover": cmd_recover, "play": cmd_play, "fetch-tool": cmd_fetch_tool, "dash-info": cmd_dash_info}
+    # BUILD-REMOVE-START-ADB
     handlers["adb-access"] = cmd_adb_access
+    # BUILD-REMOVE-END-ADB
     try:
         return handlers[args.cmd](args) or 0
     except Fail as e:

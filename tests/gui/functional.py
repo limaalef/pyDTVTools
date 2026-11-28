@@ -201,7 +201,7 @@ else: sys.exit(1)
     cur["m"] = u1
     w = G.MainWindow(); w.show(); wait(300); done(w)
     ap = w.pages["adb"]
-    check("adb: página fica em Origem, acima da Captura DASH", [w.nav.item(i).text() for i in range(w.nav.count())][:4] == ["Origem", "Acesso via ADB", "Captura DASH DTV+", "Edição"])
+    check("adb: página fica em Origem, acima da Captura DASH", [w.nav.item(i).text() for i in range(w.nav.count())][:4] == ["Origem", "Acesso via ADB", "Captura DASH DTV+", "Recuperar gravação"])
     check("adb: o recurso está dentro do dtv_gui.py (sem módulo separado)", not os.path.exists(os.path.join(os.path.dirname(G.__file__), "dtv_gui_adb.py")))
     ap.api_port.setValue(sa.server_address[1]); ap.interval.setValue(1); ap.adb_path.edit.setText(os.path.join(tmp, "nao_existe_adb")); ap.device.setText("192.168.0.20")
     ap.start_btn.click(); until(lambda: not ap.running, 15000); wait(400)
@@ -591,6 +591,22 @@ for key, page in w.pages.items():
 check("formulários: texto ao lado do campo centralizado (%d linhas)" % rows, rows > 20 and not bad)
 if bad:
     print("DEBUG", bad[:6])
+w.close()
+# --- 1i. Recuperar gravação: analisa a pasta sozinho, só libera o botão depois, e roda o comando
+w = G.MainWindow(); w.show(); wait(300); done(w)
+rp = w.pages["recover"]
+check("recuperar: página em Origem, depois da Captura DASH", w.nav.item(3).text() == "Recuperar gravação" and w.nav.item(3).flags() & Qt.ItemFlag.ItemIsSelectable)
+check("recuperar: sem pasta o botão fica desabilitado e a dica avisa", not rp.start_btn.isEnabled() and "pasta" in rp.msg.text())
+rec_dir = os.path.join(tmp, "capture_x_tmp"); os.makedirs(rec_dir, exist_ok=True)
+rp.folder.setText(rec_dir)
+until(lambda: rp._scan_ok, 15000); done(w)
+check("recuperar: a pasta é analisada sozinha e o resumo aparece", rp.start_btn.isEnabled() and "4.521" in rp.found.text() and "com áudio" in rp.found.text())
+check("recuperar: o nome padrão da saída vem da análise", "capture_x.mp4" in rp.out.edit.placeholderText())
+rp.start_btn.click(); until(lambda: w.runner.busy, 5000); until(lambda: not w.runner.busy, 20000); wait(300)
+check("recuperar: o comando roda e a gaveta de atividade mostra o resultado", w.panel.isVisible() or w._drawer_open)
+leg = os.path.join(tmp, "legacy_tmp"); os.makedirs(leg, exist_ok=True)
+rp.folder.setText(leg); until(lambda: rp._scan_ok and "anterior" in rp.found.text(), 15000)
+check("recuperar: pasta antiga avisa que não tem os tempos", "anterior" in rp.found.text())
 w.close()
 # --- 1j. Prévia SDR ao vivo da captura de frame (core de verdade, vídeo HDR10 sintético)
 import shutil as _sh, subprocess as _sp

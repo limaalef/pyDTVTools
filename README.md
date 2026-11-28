@@ -28,6 +28,8 @@ Este projeto conta com uma interface gráfica e releases automáticos com o exec
 | `sdr` | Gera imagens SDR a partir de um PNG HDR salvo |
 | `preview` | Extrai quadros reduzidos em SDR (com LCEVC) de alguns instantes: usado na prévia do Corte MP4 |
 | `play` | Reproduz um trecho no `ffplay`, sem áudio, com LCEVC e conversão HDR → SDR |
+| `frame-preview` | Prévia SDR de um quadro (usada pela página Captura de frame): decodifica uma vez, sem LCEVC, em 960 px de largura (`--width`), guarda o quadro em cache (`--cache-dir`) e refaz só o tone mapping a cada ajuste. Grava o PNG em `-o` |
+| `recover` | Termina o MP4 de uma captura DASH interrompida a partir da pasta temporária `capture_AAAAMMDD_HHMMSS_tmp`; o formato da pasta é reconhecido sozinho (`--scan` só analisa; `--fps` para pastas antigas; `--delete-temp`; `--keep-lead-in`; `-o`; `--overwrite`) |
 | `dash-info` | Lê o manifesto DASH e lista o que o stream traz (vídeo, LCEVC, áudio e legendas), sem baixar mídia |
 | `fetch-tool` | Baixa um programa (no Windows, o pacote ffmpeg + ffplay + mpegh do `limaalef/ffmpeg-autobuild-lcevc-mpegh`; ou um .zip/.tar informado), confere o SHA-256, mostra a licença e extrai |
 | `doctor` | Verifica os programas externos e os módulos Python necessários para o script funcionar |

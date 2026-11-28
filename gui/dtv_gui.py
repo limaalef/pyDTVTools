@@ -14,7 +14,6 @@ import sys
 
 APP_NAME = "DTV Tools"
 APP_VERSION = "1.5.0"
-APP_VERSION = "1.3.2"
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--cli":
@@ -1655,6 +1654,124 @@ class TranscodePage(Page):
 
 
 # ═════════════════════════════ Quadro / imagem ═════════════════════════════
+class RecoverPage(Page):
+    title = "Recuperar gravação"
+    subtitle = "Finaliza o MP4 de uma captura que foi interrompida, a partir da pasta temporária. O formato da pasta é reconhecido sozinho."
+    label_w = 150
+
+    def build(self, lay):
+        self._scan_ok = False
+        self._scanned = ""
+        g, f = self.group("Pasta da gravação")
+        self.folder = FileEdit("dir", placeholder="Captura DASH - DTV Tools", key="rc_in")
+        self.scan_btn = QPushButton("Analisar a pasta")
+        self.folder.add_button(self.scan_btn)
+        f.addRow("Pasta temporária", self.folder)
+        self.found = QLabel("")
+        self.found.setWordWrap(True)
+        self.found.setTextFormat(Qt.TextFormat.RichText)
+        set_px(self.found, 13)
+        f.addRow("", self.found)
+        lay.addWidget(g)
+
+        g2, f2 = self.group("Saída")
+        self.out = FileEdit("save", "MP4 (*.mp4)", "Padrão: o nome que a captura usaria, ao lado da pasta", key="rc_out")
+        self.overwrite = QCheckBox("Substituir arquivo existente")
+        self.delete_tmp = QCheckBox("Apagar a pasta temporária depois de recuperar")
+        f2.addRow("Arquivo final", self.out)
+        f2.addRow("", self.overwrite)
+        f2.addRow("", self.delete_tmp)
+        lay.addWidget(g2)
+
+        self.adv = Collapsible("Avançado: pastas antigas e início")
+        f3 = QFormLayout(label_w=200)
+        self.fps = self.spin(1, 240, 59.94, 0.01, 2, suffix=" fps")
+        self.fps.setFixedWidth(140)
+        self.keep_lead = QCheckBox("Manter o início sem casamento entre vídeo e áudio")
+        f3.addRow("Taxa de quadros (sem diário)", self.fps)
+        f3.addRow("", self.keep_lead)
+        self.adv.content.addLayout(f3)
+        self.adv.content.addWidget(muted_label("A taxa só vale para pastas de versões anteriores, que não guardaram os tempos dos quadros."))
+        lay.addWidget(self.adv)
+        self.fps.valueChanged.connect(lambda *_: self._adv_summary())
+        self._adv_summary()
+
+        self.start_btn = self.primary("Recuperar gravação", lambda: self.run_built(self.build_jobs))
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(450)
+        self._timer.timeout.connect(self.scan)
+        self.folder.changed.connect(self._folder_changed)
+        self.scan_btn.clicked.connect(lambda: self.scan(force=True))
+        self.remember("recover", {"overwrite": self.overwrite, "delete_tmp": self.delete_tmp, "fps": self.fps, "keep_lead": self.keep_lead})
+        self.update_buttons()
+
+    def _adv_summary(self):
+        self.adv.set_summary(f"{self.fps.value():.2f} fps".replace(".", ","))
+
+    def _folder_changed(self, *_):
+        self._scan_ok = False
+        self.found.setText("")
+        self.update_buttons()
+        if self.folder.text() and os.path.isdir(self.folder.text()):
+            self._timer.start()
+
+    def update_buttons(self):
+        for b in self.action_buttons:
+            b.setEnabled(not self._busy and (self._scan_ok or b is self.scan_btn))
+        self.scan_btn.setEnabled(not self._busy and bool(self.folder.text()))
+        if not self._busy:
+            if self._scan_ok:
+                self.set_hint("Pronto para recuperar: o MP4 é montado a partir dos arquivos da pasta.")
+            else:
+                self.set_hint("Escolha a pasta temporária da gravação para começar.", warn=True)
+
+    def scan(self, force: bool = False):
+        path = self.folder.text()
+        if not path or (not force and path == self._scanned and self._scan_ok):
+            return
+        self._scanned = path
+        self.found.setText("Analisando…")
+        self.run([Job("Analisar a pasta", ["recover", path, "--scan", *self.extra("recover")], kind="recover", page=self, meta={"quiet": True, "scan": True})])
+
+    def handle_result(self, job, res):
+        if not job.meta.get("scan"):
+            return
+        info = (res.get("outputs") or [{}])[0]
+        dur = info.get("duration") or 0
+        lines = [f"<b>{info.get('layout_label') or 'Formato reconhecido'}</b>"] if info.get("layout_label") else []
+        bits = [f"{info.get('frames', 0):,}".replace(",", ".") + " quadros" if info.get("frames") else "quadros não registrados",
+                fmt_hms(dur) if dur else "duração desconhecida", "com áudio" if info.get("audio") else "sem áudio",
+                "com legenda" if info.get("subtitles") else "sem legenda", f"estado: {info.get('state', '?')}"]
+        lines.append(" · ".join(bits))
+        if not info.get("has_timing"):
+            lines.append("Pasta sem o diário de tempos (versão anterior): o MP4 sai com taxa de quadros constante, sem legenda e sem o atraso do áudio.")
+        self.found.setText("<br>".join(lines))
+        self.out.edit.setPlaceholderText(info.get("out") or "")
+        self._scan_ok = True
+        self.update_buttons()
+
+    def handle_error(self, job, msg):
+        if job.meta.get("scan"):
+            self._scan_ok = False
+            self.found.setText(msg)
+            self.update_buttons()
+        else:
+            self.show_error(msg)
+
+    def build_jobs(self):
+        path = self.folder.text()
+        if not path or not os.path.isdir(path):
+            raise UserError("Escolha a pasta temporária da gravação.")
+        a = ["recover", path, "--fps", f"{self.fps.value():.2f}", *self.extra("recover")]
+        if self.out.text():
+            a += ["-o", self.out.text()]
+        for flag, box in (("--overwrite", self.overwrite), ("--delete-temp", self.delete_tmp), ("--keep-lead-in", self.keep_lead)):
+            if box.isChecked():
+                a.append(flag)
+        return [Job("Recuperar gravação", a, kind="recover", page=self)]
+
+
 class FramePage(Page):
     title = "Captura de frame"
     subtitle = "Salva frames do vídeo como imagem HDR nativa e/ou SDR com tone mapping"
@@ -2411,6 +2528,7 @@ class ToolsPage(Page):
 
 
 # ═════════════════════════════ janela principal ═════════════════════════════
+# BUILD-REMOVE-START-4
 # ═════════════════════════════ Acesso via ADB (fora das compilações) ═════════════════════════════
 class StepRow(QWidget):
     def __init__(self, n: int, title: str, parent=None):
@@ -2476,13 +2594,13 @@ class AdbPage(Page):
         self.out_port = self.spin(0, 65535, 0, special="Igual")
         self.out_port.setFixedWidth(120)
         for label, spin, hint in (("Porta de conexão", self.api_port, "API do player, no aparelho"),
-                                  ("Porta de saída", self.out_port, "neste computador (Igual = a do aparelho)")):
+                                  ("Porta de saída", self.out_port, "neste computador (0 = a do aparelho)")):
             row = QHBoxLayout()
             row.setSpacing(12)
             row.addWidget(spin)
             hl = QLabel(hint)
             set_px(hl, 12)
-            tone(hl, 0.63)
+            tone(hl, 0.30)
             row.addWidget(hl, 1)
             f.addRow(label, row)
         self.poll = QCheckBox("Acompanhar o endereço (troca de canal ou falha de sinal)")
@@ -2760,6 +2878,7 @@ class AdbPage(Page):
             return
         self.win.pages["dash"].url.setText(u)
         self.win.nav.setCurrentRow(self.win.nav.row(self.win._nav_icons["dash"]))
+# BUILD-REMOVE-END-4
 
 
 class NavDelegate(QStyledItemDelegate):
@@ -2875,8 +2994,11 @@ class MainWindow(QMainWindow):
             table[lst.row(it)] = idx
 
         section("Origem")
+        # BUILD-REMOVE-START-3
         add("adb", AdbPage)
+        # BUILD-REMOVE-END-3
         add("dash", DashPage)
+        add("recover", RecoverPage)
         section("Edição")
         add("frame", FramePage)
         add("cut", CutPage)

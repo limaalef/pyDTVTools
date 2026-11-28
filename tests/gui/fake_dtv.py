@@ -153,6 +153,14 @@ def main():
         FEED = feed
         run_steps(T.DASH_STEPS, T.DASH_WEIGHTS, hold_at=hold, delay=0.01)
         ev(type="result", out="x", outputs=outputs("capture_20261122_145001.mp4"), notes=[], rows=[]); return 0
+    if cmd == "recover" and "--scan" in a:
+        ev(type="result", out=a[1], outputs=[{"kind": "recover-scan", "title": "Pasta analisada", "path": a[1], "size": 1, "layout": "dash-capture",
+                                              "layout_label": "Captura DASH (pasta capture_AAAAMMDD_HHMMSS_tmp)", "frames": 4521, "duration": 75.4,
+                                              "audio": True, "subtitles": False, "state": "capturing", "out": "/home/usuario/Vídeos/capture_x.mp4",
+                                              "has_timing": "legacy" not in a[1]}], notes=[], rows=[]); return 0
+    if cmd == "recover":
+        run_steps([("scan", "Analisar a pasta"), ("package", "Empacotar o MP4 (MP4Box)"), ("verify", "Verificar o LCEVC")], {"scan": 5, "package": 85, "verify": 10}, hold_at=hold, delay=0.01)
+        ev(type="result", out="x", outputs=outputs("capture_x.mp4"), notes=[], rows=[["Quadros", "4521"]]); return 0
     if cmd == "frame":
         run_steps(T.FRAME_STEPS, T.FRAME_WEIGHTS, hold_at=hold, delay=0.01)
         ev(type="result", out="x", outputs=[{"kind": "frame-hdr", "title": "HDR", "path": os.environ.get("FAKE_IMG_HDR", "/tmp/hdr.png"), "size": 20_000_000},
