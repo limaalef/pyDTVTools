@@ -10,7 +10,7 @@ def test_safe_rmtree_refuses_foreign_folder(tmp_path):
     (downloads / "important.txt").write_text("x")
     assert d.safe_rmtree(downloads) is False
     assert (downloads / "important.txt").exists()
-    assert any("not deleted" in n.lower() or "not created" in n.lower() for n in d.NOTES)
+    assert any("não apagada" in n.lower() or "não foi criada" in n.lower() for n in d.NOTES)
 
 
 def test_safe_rmtree_deletes_own_folder(tmp_path):
@@ -73,7 +73,7 @@ def test_mp4box_title_is_safe():
 
 
 def test_free_space_check(tmp_path):
-    with pytest.raises(d.Fail, match="Not enough free space"):
+    with pytest.raises(d.Fail, match="Pouco espaço livre"):
         d.check_free_space(tmp_path, 1 << 60, "test")
     d.check_free_space(tmp_path, 10, "test")
 

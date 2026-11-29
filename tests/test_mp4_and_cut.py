@@ -64,8 +64,8 @@ def test_cut_lossless_snap_and_av_fix(sample_mp4, tmp_path):
     res = [e for e in ev if e["type"] == "result"][0]
     c = res["outputs"][0]
     assert (c["kind"], c["start"], c["end"]) == ("cut", 8.0, 16.0) and c["path"] == str(out)
-    assert "FIXED" in text or "in sync" in text                                # the 0.5 s audio delay is kept in sync
-    assert "cut starts exactly at the chosen IDR" in text
+    assert "CORRIGIDO" in text or "em sincronia" in text                                # the 0.5 s audio delay is kept in sync
+    assert "o corte começa exatamente no IDR escolhido" in text
     v = _pts(out)
     assert v[0] == pytest.approx(0.0, abs=0.1) and v[-1] == pytest.approx(7.96, abs=0.1)
     # --snap
@@ -85,7 +85,7 @@ def test_cut_never_overwrites_without_flag(sample_mp4, tmp_path):
     rc, text, ev = run_cli("mp4-cut", sample_mp4, "-s", "2", "-e", "8", "-o", out, "--overwrite")
     assert out.read_bytes() != first
     rc, text, ev = run_cli("mp4-cut", sample_mp4, "-s", "2", "-e", "8", "-o", sample_mp4, "--overwrite")
-    assert rc == 2 and "overwrite the input" in text
+    assert rc == 2 and "sobrescreveria o de entrada" in text
 
 
 @need_mp4box
@@ -93,7 +93,7 @@ def test_cut_validations_and_odd_names(sample_mp4, tmp_path):
     rc, text, ev = run_cli("mp4-cut", sample_mp4, "-s", "30", "-e", "40", "--progress-json")
     assert rc == 2 and any(e["type"] == "error" for e in ev)
     rc, text, ev = run_cli("mp4-cut", sample_mp4, "-s", "1", "--progress-json")
-    assert rc == 2 and "pairs" in next(e for e in ev if e["type"] == "error")["message"]
+    assert rc == 2 and "em pares" in next(e for e in ev if e["type"] == "error")["message"]
     odd = tmp_path / "a#b:c.mp4"
     odd.write_bytes(sample_mp4.read_bytes())
     rc, text, ev = run_cli("mp4-cut", odd, "-s", "2", "-e", "6", "--progress-json")

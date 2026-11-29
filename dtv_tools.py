@@ -232,7 +232,7 @@ _LEGACY_TMP = re.compile(r"(_dtvtmp|_mptmp|_capture_tmp)$")
 
 def make_tmp_dir(p: Path) -> Path:
     p.mkdir(parents=True, exist_ok=True)
-    (p / TMP_MARK).write_text("created by dtv_tools; safe to delete\n", encoding="utf-8")
+    (p / TMP_MARK).write_text("criada pelo dtv_tools; pode apagar\n", encoding="utf-8")
     return p
 
 
@@ -242,7 +242,7 @@ def safe_rmtree(p) -> bool:
     if not p.is_dir():
         return True
     if not ((p / TMP_MARK).is_file() or _LEGACY_TMP.search(p.name)):
-        note(f"Folder not deleted for safety (it was not created by dtv_tools): {p}")
+        note(f"Pasta não apagada por segurança (não foi criada pelo dtv_tools): {p}")
         return False
     shutil.rmtree(p, ignore_errors=True)
     return True
@@ -265,10 +265,10 @@ def tmp_session(tmp: Path, sig: dict) -> bool:
         if f.is_file() and f.read_text(encoding="utf-8", errors="replace") == sig_json:
             reused = True
         elif f.is_file() or any(x.name != TMP_MARK for x in tmp.iterdir()):
-            note("Source file or parameters changed since the previous run (or its folder is unversioned): "
-                 "discarding the old intermediate files.")
+            note("O arquivo de origem ou os parâmetros mudaram desde a execução anterior (ou a pasta não tem versão): "
+                 "descartando os arquivos intermediários antigos.")
             if not safe_rmtree(tmp):
-                raise Fail(f"Cannot reuse or clean the temporary folder: {tmp}")
+                raise Fail(f"Não consegui reaproveitar nem limpar a pasta temporária: {tmp}")
     make_tmp_dir(tmp)
     f.write_text(sig_json, encoding="utf-8")
     return reused
@@ -277,9 +277,9 @@ def tmp_session(tmp: Path, sig: dict) -> bool:
 def check_free_space(folder: Path, needed: int, what: str, hard=True):
     free = shutil.disk_usage(folder).free
     if free < needed:
-        msg = f"Not enough free space for {what}: about {human(needed)} needed in {folder}, {human(free)} free."
+        msg = f"Pouco espaço livre para {what}: são necessários cerca de {human(needed)} em {folder}, há {human(free)}."
         if hard:
-            raise Fail(msg + " Free some space or use --tmpdir/--outdir on another disk.")
+            raise Fail(msg + " Libere espaço ou use --tmpdir/--outdir em outro disco.")
         note(msg)
 
 
@@ -333,14 +333,14 @@ def find_tool(key: str, given: str = ""):
             if w:
                 res = (os.path.abspath(w), "option")
             else:
-                raise Fail(f"{d['label']} not found at {d['flag']}: {given}")
+                raise Fail(f"{d['label']} não encontrado em {d['flag']}: {given}")
     else:
         cfg = load_config().get(key)
         if cfg:
             if Path(cfg).is_file():
                 res = (str(Path(cfg).resolve()), CONFIG_PATH.name)
             else:
-                note(f"{CONFIG_PATH.name}: the path for '{key}' does not exist: {cfg}")
+                note(f"{CONFIG_PATH.name}: o caminho de '{key}' não existe: {cfg}")
         if res is None:
             for n in d["names"]:
                 w = shutil.which(n)
@@ -368,8 +368,8 @@ def find_tool(key: str, given: str = ""):
         except Fail:
             pass
     if res is None:
-        raise Fail(f"{d['label']} not found. Searched: {d['flag']} option, {CONFIG_PATH.name}, PATH, {TOOLS_DIR}. "
-                   "Run 'dtv_tools.py doctor' for details.")
+        raise Fail(f"{d['label']} não encontrado. Procurei em: opção {d['flag']}, {CONFIG_PATH.name}, PATH, {TOOLS_DIR}. "
+                   "Rode 'dtv_tools.py doctor' para detalhes.")
     log(f"{d['label']}: {res[0]} ({res[1]})")
     _TOOL_CACHE[ck] = res
     return res
@@ -492,7 +492,7 @@ class MP4BoxJob:
             try:
                 os.symlink(src, dst)
             except OSError:
-                note(f"Could not link '{Path(src).name}'; copying it to a temporary folder for MP4Box.")
+                note(f"Não consegui criar o vínculo de '{Path(src).name}'; copiando para uma pasta temporária para o MP4Box.")
                 shutil.copy2(src, dst)
         return name
 
@@ -564,12 +564,12 @@ atexit.register(_cleanup_aliases)
 
 
 def cmd_doctor(a):
-    set_steps([("check", "Check the external programs")])
+    set_steps([("check", "Verificar os programas externos")])
     set_stages({"check": 100})
     step("check", "running")
     needed_by = {
         "mp4box": "ts-tv3, mp4-cut, dash-capture, mpegh-scan, mpegh-audio, transcode (audio rendering)",
-        "ffmpeg": "mpegh-audio, transcode, frame (required); LCEVC decoding (needs a build with the 'lcevc' filter)",
+        "ffmpeg": "mpegh-audio, transcode, frame (obrigatório); decodificação LCEVC (exige uma build com o filtro 'lcevc')",
         "mpegh_ui": "mpegh-scan, mpegh-audio, transcode (audio rendering)",
         "mpegh_decoder": "mpegh-audio, transcode (audio rendering)",
         "ffplay": "play (video preview in Cut MP4; optional)",
@@ -595,18 +595,18 @@ def cmd_doctor(a):
                     entry["caps"]["vvc"] = None
             say(f"{d['label']}: {path}  [{src}]" + (f"  {entry['version']}" if entry["version"] else ""), "ok")
             if key == "ffmpeg":
-                say("  Video encoders: " + ", ".join(f"{ENCODERS[k]['ffmpeg']} {'ok' if v else 'no'}" for k, v in entry["caps"]["encoders"].items()))
+                say("  Codificadores de vídeo: " + ", ".join(f"{ENCODERS[k]['ffmpeg']} {'ok' if v else 'não'}" for k, v in entry["caps"]["encoders"].items()))
             if key == "ffmpeg" and not entry["caps"]["lcevc_filter"]:
-                say("  ffmpeg has no 'lcevc' filter: LCEVC decoding (transcode/frame) will not work.", "warn")
+                say("  O ffmpeg não tem o filtro 'lcevc': a decodificação LCEVC (transcode/frame) não vai funcionar.", "warn")
             if key == "ffplay":
                 entry["caps"]["lcevc_filter"] = "lcevc" in ffmpeg_filters(path)
             if key == "mp4box" and entry["caps"].get("vvc") is False:
-                say("  MP4Box older than GPAC 2.0: VVC support is probably missing.", "warn")
+                say("  MP4Box anterior ao GPAC 2.0: provavelmente sem suporte a VVC.", "warn")
         except Fail as e:
-            say(f"{d['label']}: NOT FOUND ({e})" + (" (optional)" if d.get("optional") else ""), "" if d.get("optional") else "warn")
+            say(f"{d['label']}: NÃO ENCONTRADO ({e})" + (" (opcional)" if d.get("optional") else ""), "" if d.get("optional") else "warn")
             problems.append(key)
         tools.append(entry)
-        rows.append([d["label"], entry["path"] or "not found"])
+        rows.append([d["label"], entry["path"] or "não encontrado"])
     mods = {}
     mod_use = {"requests": "dash-capture", "rich": "dash-capture live panel", "numpy": "frame, sdr", "PIL": "frame, sdr (SDR images)"}
     for idx, (mod, use) in enumerate(mod_use.items()):
@@ -616,16 +616,16 @@ def cmd_doctor(a):
             mods[mod] = True
         except ImportError:
             mods[mod] = False
-        say(f"Python module '{mod}' ({use}): " + ("ok" if mods[mod] else "not installed (pip install " + ("pillow" if mod == "PIL" else mod) + ")"),
+        say(f"Módulo Python '{mod}' ({use}): " + ("ok" if mods[mod] else "não instalado (pip install " + ("pillow" if mod == "PIL" else mod) + ")"),
             "ok" if mods[mod] else "warn")
-        rows.append([f"python:{mod}", "ok" if mods[mod] else "missing"])
+        rows.append([f"python:{mod}", "ok" if mods[mod] else "ausente"])
     if sys.version_info < (3, 9):
-        say(f"Python {sys.version.split()[0]} is too old (3.9+ required).", "err")
+        say(f"Python {sys.version.split()[0]} é antigo demais (exige 3.9+).", "err")
         problems.append("python")
     required_missing = [k for k in problems if k in ("mp4box", "python")]
     progress("check", 1.0, force=True)
     step("check", "done" if not required_missing else "error",
-         "all required programs found" if not required_missing else "missing: " + ", ".join(required_missing))
+         "todos os programas obrigatórios encontrados" if not required_missing else "faltando: " + ", ".join(required_missing))
     ev(type="result", out="", outputs=[], notes=NOTES, rows=rows, tools=tools, modules=mods, version=__version__,
        protocol=PROTOCOL_VERSION, features=list(FEATURES))
     return 2 if required_missing else 0
@@ -817,11 +817,11 @@ for _n in ("ev", "say", "log", "note", "step", "progress"):
     globals()[_n] = _locked(globals()[_n])
 
 
-def human(n):
+def human(n, nd=2):
     n = float(n)
     for u in ("B", "KB", "MB", "GB", "TB"):
         if n < 1024 or u == "TB":
-            return f"{n:.0f} {u}" if u == "B" else f"{n:.2f} {u}"
+            return f"{n:.0f} {u}" if u == "B" else f"{n:.{nd}f} {u}"
         n /= 1024
 
 
@@ -1385,7 +1385,7 @@ def mp4_read_moov(path):
                 moov = (pos, hl, size)
             pos += size
         if moov is None:
-            raise Fail("'moov' box not found: the file is not a regular MP4 (fragmented MP4 is not supported here).")
+            raise Fail("Caixa 'moov' não encontrada: o arquivo não é um MP4 comum (MP4 fragmentado não é suportado aqui).")
         f.seek(moov[0] + moov[1])
         data = f.read(moov[2] - moov[1])
     return data, moov[0] + moov[1], boxes
@@ -1738,7 +1738,7 @@ def retime_mp4_tracks(path, specs, origin_sec):
                     n_ = struct.unpack(">I", kid.data[4:8])[0]
                     vals = [x + delta for x in struct.unpack(f">{n_}I", kid.data[8:8 + 4 * n_])]
                     if vals and max(vals) > 0xFFFFFFFF:
-                        raise Fail("The file is too large to move its index: re-mux it with 64-bit offsets.")
+                        raise Fail("O arquivo é grande demais para mover o índice: refaça o mux com offsets de 64 bits.")
                     kid.data = kid.data[:8] + struct.pack(f">{n_}I", *vals)
                 elif kid.t == b"co64":
                     n_ = struct.unpack(">I", kid.data[4:8])[0]
@@ -1835,7 +1835,6 @@ def mp4_trim_head(path, plan, dest=None):
     """
     tables = mp4_tables(path)
     moov_buf, moov_off, top = mp4_read_moov(path)
-    mbox = next(b for b in top if b[0] == b"moov")
     tree = _parse_tree(moov_buf)
     moov_box = _Box(b"moov", b"", tree)
     mvhd = next(b for b in tree if b.t == b"mvhd")
@@ -1861,7 +1860,7 @@ def mp4_trim_head(path, plan, dest=None):
         s0 = plan["start"].get(tid, 0)
         offs_old = mp4_sample_offsets(tr)
         if len(offs_old) != n_old or len(tr["sizes"]) != n_old:
-            raise Fail("MP4 sample tables are inconsistent; the start was not trimmed.")
+            raise Fail("As tabelas de amostras do MP4 estão inconsistentes; o início não foi aparado.")
         timed = tr["handler"] in ("vide", "soun")                 # A/V: edit list; text tracks: their own times are shifted instead
         base = tr["dts"][s0] if timed else 0
         t0s = int(round(t0 * ts_))
@@ -1991,8 +1990,8 @@ def mp4_trim_head(path, plan, dest=None):
         kids.insert(at_, box)
     new_moov = _build_tree([moov_box])
     if len(new_moov) != moov_len:
-        raise Fail("Internal error while trimming the start (size of 'moov' changed).")
-    check_free_space(Path(path).parent, total + (1 << 24), "trimming the start of the MP4")
+        raise Fail("Erro interno ao aparar o início (o tamanho do 'moov' mudou).")
+    check_free_space(Path(path).parent, total + (1 << 24), "aparar o início do MP4")
     tmp = dest or (path + ".trim.tmp")
     with open(path, "rb") as fi, open(tmp, "wb") as fo:
         fo.write(head)
@@ -2244,15 +2243,14 @@ def cmd_ts_tv3(a):
         return
 
     mp4box = find_mp4box(a.mp4box)
-    ffmpeg_bin = optional_tool("ffmpeg", a.ffmpeg)
     outdir.mkdir(parents=True, exist_ok=True)
     tmp = (Path(a.tmpdir).resolve() / f"{base}_dtvtmp") if a.tmpdir else outdir / f".{base}_dtvtmp"
     try:
         fps_arg = float(a.fps) if a.fps else None
     except (TypeError, ValueError):
-        raise Fail(f"--fps must be a number (got {a.fps!r}).")
+        raise Fail(f"--fps deve ser um número (recebi {a.fps!r}).")
     if fps_arg is not None and not (1 <= fps_arg <= 240):
-        raise Fail("--fps out of range (1-240).")
+        raise Fail("--fps fora do intervalo (1-240).")
     run_sig = {"v": 1, "src": src_sig(src), "prog": prog, "fps": fps_arg, "lcevc_size": a.lcevc_size,
                "pids": [str(getattr(a, k, "") or "") for k in ("vvc_pid", "lcevc_pid", "mpegh_pid")]}
     if not a.dry_run:
@@ -2342,7 +2340,7 @@ def cmd_ts_tv3(a):
         for es_ in wanted.values():
             w_ = unwrap_index(es_)
             if w_:
-                note(f"PID 0x{es_.pid:04X}: the 33-bit PTS/DTS counter wrapped {w_} time(s) (capture longer than ~26.5 h); timestamps were unwrapped.")
+                note(f"PID 0x{es_.pid:04X}: o contador de 33 bits do PTS/DTS deu a volta {w_} vez(es) (captura com mais de ~26,5 h); os tempos foram corrigidos.")
 
         step("classify", "running")
         vvc_pid = pid_arg(getattr(a, "vvc_pid", None))
@@ -2448,9 +2446,9 @@ def cmd_ts_tv3(a):
             a_first = (min(a_pts) / 90000.0) if a_pts else None
         a_delay = av_delay_ms(a_first, origin)
         if a_first is not None and origin is not None:
-            say(f"Audio starts {(a_first - origin) * 1000:+.0f} ms from the first video frame" + (f" (delay={a_delay} ms applied)" if a_delay else ""))
+            say(f"O áudio começa {(a_first - origin) * 1000:+.0f} ms em relação ao primeiro quadro de vídeo" + (f" (atraso de {a_delay} ms aplicado)" if a_delay else ""))
         if v_timing is None:
-            note("Too many missing video timestamps: the MP4 keeps a constant frame rate (--fps).")
+            note("Faltam muitos tempos de vídeo: o MP4 mantém taxa de quadros constante (--fps).")
         step("build", "done")
         progress("build", 1, force=True)
 
@@ -2479,9 +2477,9 @@ def cmd_ts_tv3(a):
                     rt = retime_mp4_tracks(str(tmp_out), specs_, origin)
                     bad = {k_: v_ for k_, v_ in rt.items() if v_ != "ok"}
                     if bad:
-                        note("Real PTS timing not applied to some tracks: " + "; ".join(f"track {k_}: {v_}" for k_, v_ in bad.items()))
+                        note("Tempos reais (PTS) não aplicados a algumas trilhas: " + "; ".join(f"trilha {k_}: {v_}" for k_, v_ in bad.items()))
                     else:
-                        log("single: timing rebuilt from the real PTS/DTS")
+                        log("single: tempos refeitos a partir dos PTS/DTS reais")
                 shutil.move(str(tmp_out), str(out_paths["single"]))
                 single_done.write_text("ok", encoding="utf-8")
                 made.append({"kind": "single", "title": "single-track (VVC + SEI LCEVC" + (" + MPEG-H)" if has_mpegh else ")"),
@@ -2523,9 +2521,9 @@ def cmd_ts_tv3(a):
                     rt = retime_mp4_tracks(str(tmp_out), specs_, origin)
                     bad = {k_: v_ for k_, v_ in rt.items() if v_ != "ok"}
                     if bad:
-                        note("Real PTS timing not applied to some tracks: " + "; ".join(f"track {k_}: {v_}" for k_, v_ in bad.items()))
+                        note("Tempos reais (PTS) não aplicados a algumas trilhas: " + "; ".join(f"trilha {k_}: {v_}" for k_, v_ in bad.items()))
                     else:
-                        log("dual: timing rebuilt from the real PTS/DTS")
+                        log("dual: tempos refeitos a partir dos PTS/DTS reais")
                 shutil.move(str(tmp_out), str(out_paths["dual"]))
                 dual_done.write_text("ok", encoding="utf-8")
                 made.append({"kind": "dual", "title": "dual-track (vvc1 + lvc1" + (" + mhm1)" if has_mpegh else ")"),
@@ -2579,7 +2577,6 @@ FORMATS = {
 }
 ELEM_RX = re.compile(r"^(non)?interactiveaudioelement(switch)?$", re.I)
 MPEGH_FRAME_S = 1024 / 48000.0
-MPEGH_STAGES = ("prepare", "decode", "check", "encode", "report")
 
 
 def default_fmt(ch):
@@ -3521,13 +3518,6 @@ def detect_native_info(audio_mp4, ffmpeg=None, mp4box=None):
     return 2, info
 
 
-def detect_native_cicp(audio_mp4, ffmpeg=None, mp4box=None):
-    cicp, info = detect_native_info(audio_mp4, ffmpeg, mp4box)
-    if info["note"]:
-        note(info["note"])
-    return cicp
-
-
 def do_scan(a):
     src = Path(a.input).resolve()
     if not src.is_file():
@@ -4251,7 +4241,7 @@ def mpegh_render(a, src, tools, outdir, tmp, raw_opts=None, fmt_override=None, p
             iso_dir.mkdir(parents=True, exist_ok=True)
             (iso_dir / TMP_MARK).write_text("dtv_tools temporary folder\n")
             job_audio = iso_dir / "audio.mp4"
-            check_free_space(iso_dir, audio.stat().st_size + (64 << 20), "the edited copy of the audio")
+            check_free_space(iso_dir, audio.stat().st_size + (64 << 20), "a cópia editada do áudio")
             if isolate_stream(audio, job_audio, opt["iso_keep"], opt["iso_preset"]) == 0:
                 raise Fail(f"Não consegui editar a cena de áudio para isolar {opt['title']}.")
             job_states = load_scene(iso_dir, ui, job_audio, quiet=True)
@@ -4487,8 +4477,8 @@ def cmd_mpegh_audio(a):
 
 
 # ──────────────────────────── mp4-cut ────────────────────────────
-CUT_STEPS = [("read", "Read the keyframe table"), ("cut", "Cut without re-encoding (MP4Box)"),
-             ("sync", "Check / fix the A/V sync")]
+CUT_STEPS = [("read", "Ler a tabela de quadros-chave"), ("cut", "Cortar sem recodificar (MP4Box)"),
+             ("sync", "Verificar / corrigir o sincronismo A/V")]
 CUT_WEIGHTS = {"read": 8, "cut": 80, "sync": 12}
 
 
@@ -4502,9 +4492,9 @@ def parse_time_input(t_str):
     try:
         parts = [float(p) for p in str(t_str).strip().replace(",", ".").split(":")]
     except ValueError:
-        raise Fail(f"Invalid time: {t_str!r} (use HH:MM:SS.mmm, MM:SS or seconds).")
+        raise Fail(f"Tempo inválido: {t_str!r} (use HH:MM:SS.mmm, MM:SS ou segundos).")
     if not 1 <= len(parts) <= 3 or any(p < 0 for p in parts):
-        raise Fail(f"Invalid time: {t_str!r}.")
+        raise Fail(f"Tempo inválido: {t_str!r}.")
     total = 0.0
     for p in parts:
         total = total * 60 + p
@@ -4520,7 +4510,7 @@ def cut_timeline(path):
     tracks = mp4_tables(path)
     v = next((t for t in tracks if t["handler"] == "vide"), None)
     if not v or not v["dts"]:
-        raise Fail("No video track found in the file (fragmented MP4 is not supported).")
+        raise Fail("Nenhuma trilha de vídeo no arquivo (MP4 fragmentado não é suportado).")
     ts, n = v["ts"], len(v["dts"])
     sync = v["sync"] if v["sync"] is not None else list(range(n))
     notes = []
@@ -4528,16 +4518,16 @@ def cut_timeline(path):
         check = len(sync) <= 50000
         items = [(v["dts"][k] / ts, k + 1, mp4_sync_kind(v, f, k) if check else "?") for k in sync if 0 <= k < n]
     if not items:
-        raise Fail("The video track has no sync samples (stss).")
+        raise Fail("A trilha de vídeo não tem amostras de sincronismo (stss).")
     good = [i for i in items if i[2] in ("IDR", "?")]
     if len(good) != len(items):
-        notes.append(f"{len(items) - len(good)} sync sample(s) of type CRA/BLA/GDR were left out of the cut points (leading pictures).")
+        notes.append(f"{len(items) - len(good)} amostra(s) de sincronismo do tipo CRA/BLA/GDR ficaram fora dos pontos de corte (quadros iniciais).")
     if not good:
-        notes.append("No IDR frame found: cutting at CRA/GDR frames, the first pictures of a cut may not decode.")
+        notes.append("Nenhum quadro IDR encontrado: cortando em quadros CRA/GDR, os primeiros quadros do corte podem não decodificar.")
         good = items
     shift = mp4_present(v, items[0][1] - 1) - items[0][0]
     if abs(shift) > 0.001:
-        notes.append(f"The player timeline is {shift:+.3f}s from the decode clock (edit list / frame reordering); cut times use the decode clock.")
+        notes.append(f"A linha do tempo do player difere {shift:+.3f} s do relógio de decodificação (lista de edição / reordenação de quadros); os tempos de corte usam o relógio de decodificação.")
     total = v.get("dts_end", v["dts"][-1]) / ts
     return good, total, n, ts, notes
 
@@ -4554,30 +4544,30 @@ def idr_candidates(idr, target):
 
 
 def _prompt_choice(label, target, cands, total, is_end):
-    opts = [("IDEAL (nearest IDR)", cands["nearest"]), ("Previous IDR", cands["prev"]), ("Next IDR", cands["next"])]
+    opts = [("IDEAL (IDR mais próximo)", cands["nearest"]), ("IDR anterior", cands["prev"]), ("Próximo IDR", cands["next"])]
     if is_end:
-        opts.append(("Exact end of file", (total, -1, "")))
-    print(f"\n SELECT THE {label.upper()} POINT (requested {fmt_clock(target)})")
+        opts.append(("Fim exato do arquivo", (total, -1, "")))
+    print(f"\n ESCOLHA O PONTO {label.upper()} (pedido {fmt_clock(target)})")
     for i, (d, (t, n, _)) in enumerate(opts, 1):
-        print(f" [{i}] {d:<22}: {fmt_clock(t)} | {'frame #' + str(n) if n > 0 else 'EOF':<12} | {(t - target) * 1000:+7.0f} ms")
+        print(f" [{i}] {d:<22}: {fmt_clock(t)} | {'quadro #' + str(n) if n > 0 else 'FIM':<12} | {(t - target) * 1000:+7.0f} ms")
     while True:
-        ans = input(f"Choice for {label} [1]: ").strip()
+        ans = input(f"Escolha para {label} [1]: ").strip()
         if not ans:
             return opts[0][1][0]
         if ans.isdigit() and 1 <= int(ans) <= len(opts):
             return opts[int(ans) - 1][1][0]
-        print(f" -> invalid, type 1-{len(opts)}.")
+        print(f" -> inválido, digite 1-{len(opts)}.")
 
 
 def plan_cut(idr, total, raw_s, raw_e, snap, end_snap, interactive=False):
     """(start_idr_seconds, end_seconds, start_frame_number) or raises Fail."""
     req_s, req_e = parse_time_input(raw_s), parse_time_input(raw_e)
     if req_s < 0 or req_s >= total:
-        raise Fail(f"Start {req_s:.3f}s must be between 0 and {total:.3f}s.")
+        raise Fail(f"O início {req_s:.3f} s deve estar entre 0 e {total:.3f} s.")
     if req_e <= req_s:
-        raise Fail(f"End ({req_e:.3f}s) must be greater than start ({req_s:.3f}s).")
+        raise Fail(f"O fim ({req_e:.3f} s) deve ser maior que o início ({req_s:.3f} s).")
     if req_e > total:
-        note(f"End {req_e:.3f}s is past the end of the file; using {total:.3f}s.")
+        note(f"O fim {req_e:.3f}s passa do fim do arquivo; usando {total:.3f}s.")
         req_e = total
     sc = idr_candidates(idr, req_s)
     a = _prompt_choice("START", req_s, sc, total, False) if interactive else sc[snap][0]
@@ -4589,7 +4579,7 @@ def plan_cut(idr, total, raw_s, raw_e, snap, end_snap, interactive=False):
         ec = idr_candidates(later, req_e)
         b = _prompt_choice("END", req_e, ec, total, True) if interactive else ec[end_snap][0]
     if b <= a:
-        raise Fail("The chosen end point is not after the start point.")
+        raise Fail("O ponto final escolhido não vem depois do ponto inicial.")
     return a, b, a_item[1]
 
 
@@ -4743,11 +4733,11 @@ def av_measure(src_mp4, out_mp4, t_in=None, src_tables=None):
         nota_v = ""
         if j0 is None and exp_v is not None and sv["sync"]:
             j0 = min(sv["sync"], key=lambda i: abs(sv["dts"][i] - exp_v))
-            nota_v = "video did not match by bytes; reference = requested IDR"
+            nota_v = "o vídeo não casou pelos bytes; referência = IDR pedido"
         else:
             info["video_sample"] = j0
         if j0 is None:
-            return [], {"note": "The first video frame could not be matched with the source."}
+            return [], {"note": "Não consegui casar o primeiro quadro de vídeo com a origem."}
         t_ref = mp4_present(sv, j0) - mp4_present(ov, 0)
         for ot in out_t:
             if ot is ov or not ot["sizes"]:
@@ -4757,14 +4747,14 @@ def av_measure(src_mp4, out_mp4, t_in=None, src_tables=None):
             r = {"id": ot["id"], "handler": ot["handler"], "fourcc": ot["fourcc"], "drift_ms": None,
                  "ent": None, "ts": ot["ts"], "mt": None, "note": nota_v}
             if st is None:
-                r["note"] = "track without a counterpart in the source"
+                r["note"] = "trilha sem correspondente na origem"
                 rel.append(r)
                 continue
             empty_s, mt_s, _ = mp4_edit_info(st)
             i0, amb = _match_sample(st, fs, _heads(ot, fo), mt_s + (t_ref - empty_s) * st["ts"])
             r["amb"] = amb
             if i0 is None:
-                r["note"] = "samples did not match the source (cannot be verified)"
+                r["note"] = "as amostras não casaram com a origem (não dá para verificar)"
                 rel.append(r)
                 continue
             drift = mp4_present(ot, 0) - (mp4_present(st, i0) - t_ref)
@@ -4782,14 +4772,14 @@ def av_fix(out_mp4, rel, limit_ms=0.5):
             if d is None or abs(d) < limit_ms:
                 continue
             if r.get("amb"):
-                r["note"] = "ambiguous measurement (identical audio, e.g. digital silence): not fixed"
+                r["note"] = "medição ambígua (áudio idêntico, por exemplo silêncio digital): não corrigido"
                 continue
             if r["ent"] is None:
-                r["note"] = "no edit list in the output: cannot fix"
+                r["note"] = "sem lista de edição na saída: não dá para corrigir"
                 continue
             new_mt = r["mt"] + int(round(d / 1000.0 * r["ts"]))
             if new_mt < 0:
-                r["note"] = "no pre-roll margin before the first sample: cannot fix"
+                r["note"] = "sem margem de pré-roll antes da primeira amostra: não dá para corrigir"
                 continue
             f.seek(r["ent"]["off"])
             f.write(struct.pack(">q" if r["ent"]["sz"] == 8 else ">i", new_mt))
@@ -4816,10 +4806,10 @@ def av_check_ex(src_mp4, out_mp4, t_in, expected_frame, fix=True, src_tables=Non
             lines.append(info["note"])
         vs = info.get("video_sample")
         if vs is not None and expected_frame and vs + 1 != expected_frame:
-            note(f"The cut opens at source frame #{vs + 1}, not at the requested IDR #{expected_frame}.")
-            lines.append(f"cut starts at frame #{vs + 1} (requested #{expected_frame})")
+            note(f"O corte começa no quadro #{vs + 1} da origem, e não no IDR #{expected_frame} pedido.")
+            lines.append(f"o corte começa no quadro #{vs + 1} (pedido #{expected_frame})")
         elif vs is not None:
-            lines.append(f"cut starts exactly at the chosen IDR (frame #{vs + 1})")
+            lines.append(f"o corte começa exatamente no IDR escolhido (quadro #{vs + 1})")
         after = {}
         if fix and any(r.get("drift_ms") is not None and abs(r["drift_ms"]) >= 0.5 for r in rel):
             av_fix(out_mp4, rel)
@@ -4831,16 +4821,16 @@ def av_check_ex(src_mp4, out_mp4, t_in, expected_frame, fix=True, src_tables=Non
             if d is None:
                 lines.append(f"{name}: {r['note']}")
             elif abs(d) < 0.5:
-                lines.append(f"{name}: in sync ({d:+.1f} ms)")
+                lines.append(f"{name}: em sincronia ({d:+.1f} ms)")
             else:
-                sent = "EARLY" if d < 0 else "LATE"
+                sent = "ADIANTADO" if d < 0 else "ATRASADO"
                 if r.get("fixed"):
                     res = after.get(r["id"], {}).get("drift_ms")
-                    lines.append(f"{name}: was {sent} by {abs(d):.1f} ms -> FIXED" + (f" (residual {res:+.1f} ms)" if res is not None else ""))
+                    lines.append(f"{name}: estava {sent} {abs(d):.1f} ms -> CORRIGIDO" + (f" (resíduo {res:+.1f} ms)" if res is not None else ""))
                 else:
-                    lines.append(f"{name}: {sent} by {abs(d):.1f} ms ({r['note'] or 'not fixed'})")
+                    lines.append(f"{name}: {sent} {abs(d):.1f} ms ({r['note'] or 'não corrigido'})")
     except Exception as e:  # the sync check never aborts a finished cut
-        lines.append(f"A/V check unavailable: {e}")
+        lines.append(f"Verificação A/V indisponível: {e}")
     measured = [r for r in rel if r.get("drift_ms") is not None]
     if not measured:
         status = "unverified"
@@ -4859,28 +4849,27 @@ def av_check_ex(src_mp4, out_mp4, t_in, expected_frame, fix=True, src_tables=Non
 def cmd_mp4_cut(a):
     src = Path(a.input).resolve()
     if not src.is_file():
-        raise Fail(f"File not found: {src}")
+        raise Fail(f"Arquivo não encontrado: {src}")
     mp4box = find_mp4box(a.mp4box)
-    ffmpeg_bin = optional_tool("ffmpeg", a.ffmpeg)
     set_steps(CUT_STEPS)
     set_stages(CUT_WEIGHTS)
     starts, ends = list(a.start or []), list(a.end or [])
     if len(starts) != len(ends):
-        raise Fail("Use --start and --end in pairs (same number of each).")
+        raise Fail("Use --start e --end em pares (a mesma quantidade de cada).")
 
-    say(bold(f"File: {src.name}") + dim(f"  ({human(src.stat().st_size)})"))
+    say(bold(f"Arquivo: {src.name}") + dim(f"  ({human(src.stat().st_size)})"))
     step("read", "running")
     progress("read", 0, force=True)
     idr, total, nframes, ts, tl_notes = cut_timeline(str(src))
     for n_ in tl_notes:
         note(n_)
     kinds = sorted({i[2] for i in idr})
-    say(f"Duration {fmt_clock(total)} · {nframes} frames · {len(idr)} cut points (1 every ~{total / len(idr):.2f}s) · types: {', '.join(kinds)}")
-    step("read", "done", f"{len(idr)} cut points")
+    say(f"Duração {fmt_clock(total)} · {nframes} quadros · {len(idr)} pontos de corte (1 a cada ~{total / len(idr):.2f} s) · tipos: {', '.join(kinds)}")
+    step("read", "done", f"{len(idr)} pontos de corte")
     progress("read", 1, force=True)
     if a.list_idr:
         ev(type="result", out="", outputs=[], notes=NOTES,
-           rows=[["Duration", fmt_clock(total)], ["Frames", str(nframes)], ["Cut points", str(len(idr))]],
+           rows=[["Duração", fmt_clock(total)], ["Quadros", str(nframes)], ["Pontos de corte", str(len(idr))]],
            scan={"duration": total, "frames": nframes, "timescale": ts,
                  "idr": [{"time": round(t, 6), "frame": n, "kind": k} for t, n, k in idr]})
         return
@@ -4895,15 +4884,15 @@ def cmd_mp4_cut(a):
                 cuts.append(plan_cut(idr, total, rs, re_, "nearest", "nearest", interactive=True))
             except Fail as e:
                 say(str(e), "err")
-            if input("\nAdd another cut from this file? [y/N]: ").strip().lower() not in ("y", "yes", "s", "sim"):
+            if input("\nAdicionar outro corte deste arquivo? [s/N]: ").strip().lower() not in ("y", "yes", "s", "sim"):
                 break
     elif not starts:
-        raise Fail("Give --start/--end (repeat the pair for several cuts), or use --list-idr to list the cut points.")
+        raise Fail("Informe --start/--end (repita o par para vários cortes) ou use --list-idr para listar os pontos de corte.")
     else:
         for rs, re_ in zip(starts, ends):
             cuts.append(plan_cut(idr, total, rs, re_, a.snap, a.end_snap or a.snap))
     if not cuts:
-        raise Fail("No valid cut to run.")
+        raise Fail("Nenhum corte válido para executar.")
 
     base, ext = src.with_suffix(""), src.suffix or ".mp4"
     outs = []
@@ -4917,7 +4906,7 @@ def cmd_mp4_cut(a):
         else:
             o = Path(f"{base}_cut_{i:02d}_{s_:.2f}s_{e_:.2f}s{ext}")
         if o.resolve() == src:
-            raise Fail("The output file would overwrite the input.")
+            raise Fail("O arquivo de saída sobrescreveria o de entrada.")
         outs.append(unique_path(o, a.overwrite))
     ev(type="plan", out=str(outs[0]), outs=[str(o) for o in outs])
     for i, ((s_, e_, _), o) in enumerate(zip(cuts, outs), 1):
@@ -4941,9 +4930,9 @@ def cmd_mp4_cut(a):
         made.append({"kind": "cut", "title": f"cut {fmt_clock(s_)} - {fmt_clock(e_)}", "path": str(o), "size": size,
                      "start": round(s_, 6), "end": round(e_, 6), "duration": round(e_ - s_, 6)})
         say(f"{o.name} ({human(size)})", "ok")
-    step("cut", "done" if made else "error", f"{len(made)}/{len(cuts)} cut(s)")
+    step("cut", "done" if made else "error", f"{len(made)}/{len(cuts)} corte(s)")
     if not made:
-        raise Fail("MP4Box failed on every cut.")
+        raise Fail("O MP4Box falhou em todos os cortes.")
 
     step("sync", "running")
     try:
@@ -4965,21 +4954,21 @@ def cmd_mp4_cut(a):
         progress("sync", (i + 1) / len(made), force=True)
     step("sync", "done")
 
-    rows = [["Cuts", f"{len(made)}/{len(cuts)}"], ["Total size", human(sum(m["size"] for m in made))]]
+    rows = [["Cortes", f"{len(made)}/{len(cuts)}"], ["Tamanho total", human(sum(m["size"] for m in made))]]
     ev(type="result", out=made[0]["path"], outputs=made, notes=NOTES, rows=rows, sync=sync_lines)
     if fails:
         raise Fail(f"{fails} of {len(cuts)} cut(s) failed.")
 
 
 # ──────────────────────────── dash-capture ────────────────────────────
-DASH_STEPS = [("manifest", "Read the manifest"), ("capture", "Capture the segments"),
-              ("package", "Package the MP4 (MP4Box)")]
+DASH_STEPS = [("manifest", "Ler o manifesto"), ("capture", "Capturar os segmentos"),
+              ("package", "Empacotar o MP4 (MP4Box)")]
 DASH_WEIGHTS = {"manifest": 2, "capture": 88, "package": 10}
 DASH_KINDS = ("vvc_base", "lcevc_enh", "audio")
 DASH_LOG_LEVELS = {"OFF": 0, "ERROR": 1, "WARN": 2, "INFO": 3, "DEBUG": 4}
 SEG_RETRY_SECONDS = 10
-RESPONSIBLE_USE = ("Record only streams you are entitled to record. Protected (DRM) streams are not supported "
-                   "and nothing here bypasses any protection.")
+RESPONSIBLE_USE = ("Grave apenas streams que você tem direito de gravar. Streams protegidos (DRM) não são suportados "
+                   "e nada aqui contorna qualquer proteção.")
 
 
 def _strip_ns(tag):
@@ -5287,7 +5276,6 @@ def parse_ttml_cues(xml_text):
         return it, bd
 
     def render(el, st):
-        out = []
         st = style_of(el, st)
         txt = lambda t: re.sub(r"\s+", " ", t) if t else ""
         parts = [(txt(el.text), None)]
@@ -5887,13 +5875,6 @@ def dash_fmt_speed(bps):
     return f"{bps:.0f}Bps"
 
 
-def dash_fmt_size(n):
-    for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024 or unit == "GB":
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
-        n /= 1024
-
-
 DASH_LOG_STYLES = {"ERROR": "bold red", "WARN": "yellow", "INFO": "green", "DEBUG": "bright_black"}
 
 
@@ -5969,7 +5950,7 @@ def render_dash_status(trk, post=None):
     from rich.text import Text
     active = [t for t in trk.values() if t.active]
     if not active:
-        return Group(Text(""), Text("Waiting for the manifest...", style="bright_black"))
+        return Group(Text(""), Text("Aguardando o manifesto...", style="bright_black"))
     width = max(len(t.info) for t in active)
     lines = []
     for t in active:
@@ -6097,7 +6078,7 @@ def dash_package(*, mp4box, work_dir, temp_vvc, temp_aud, timing_d, timing_p, fr
                 if sub_cues:
                     sub_srt = work_dir / "subtitles.srt"
                     sub_srt.write_text(srt_text(sub_cues), encoding="utf-8")
-                    clog("INFO", f"Subtitles: {len(sub_cues)} cues converted to tx3g (times {mode})")
+                    clog("INFO", f"Legenda: {len(sub_cues)} falas convertidas para tx3g (tempos {mode})")
                 else:
                     note("A legenda não tem nenhum texto no trecho gravado (os documentos TTML estão vazios).")
             except Exception as e_:
@@ -6127,35 +6108,35 @@ def dash_package(*, mp4box, work_dir, temp_vvc, temp_aud, timing_d, timing_p, fr
         cmd += ["-add", f"{box.inp(sub_mp4)}{':lang=' + lg if lg else ''}"]
     tmp_out = work_dir / "capture_out.mp4"
     cmd += ["-new", box.out(tmp_out)]
-    clog("INFO", f"Packaging the final MP4 ({frames} frames, {fps} fps)...")
+    clog("INFO", f"Empacotando o MP4 final ({frames} quadros, {fps} fps)...")
     try:
-        post_set("Packaging MP4 (MP4Box)", 0.0)
-        box.run(cmd, "package", lambda f, d: (progress("package", f, d), post_set("Packaging MP4 (MP4Box)", f)))
+        post_set("Empacotando o MP4 (MP4Box)", 0.0)
+        box.run(cmd, "package", lambda f, d: (progress("package", f, d), post_set("Empacotando o MP4 (MP4Box)", f)))
     except Fail:
         box.close()
         stop_live()
-        step("package", "error", "MP4Box failed")
-        clog("WARN", f"Temporary files kept in: {work_dir}")
+        step("package", "error", "o MP4Box falhou")
+        clog("WARN", f"Arquivos temporários mantidos em: {work_dir}")
         raise
     box.close()
-    post_set("Applying the real PTS timing")
+    post_set("Aplicando os tempos reais (PTS)")
     if timing_p:
         rt = retime_mp4_tracks(str(tmp_out), {1: (list(timing_d), list(timing_p))}, origin)
         if rt.get(1) != "ok":
-            note(f"Real PTS timing not applied ({rt.get(1, 'no video track')}): the MP4 keeps a constant {fps} fps.")
+            note(f"Tempos reais (PTS) não aplicados ({rt.get(1, 'sem trilha de vídeo')}): o MP4 mantém {fps} fps constantes.")
     else:
         note(f"Sem os tempos reais dos quadros: o MP4 usa taxa constante de {fps} fps.")
     sync_msg = validate_dash_sync(tmp_out, (st["first_aud_sec"] - origin)) if st["has_audio"] and origin is not None and st["first_aud_sec"] is not None else None
     lead = None
     if not keep_lead_in:
-        post_set("Trimming the start that does not match")
+        post_set("Aparando o início sem casamento")
         try:
             lead = trim_lead_in(str(tmp_out))
         except Exception as e_:
             note(f"Não consegui aparar o início sem casamento ({type(e_).__name__}: {e_}); o MP4 foi gravado inteiro e o reencode pode "
                  "sair dessincronizado (corte o início do arquivo).")
         if lead:
-            clog("INFO", f"Start trimmed so that video, audio and subtitles begin together: {lead['text']}")
+            clog("INFO", f"Início aparado para que vídeo, áudio e legenda comecem juntos: {lead['text']}")
             sync_msg = None
     try:
         pre = fix_audio_preroll(str(tmp_out))
@@ -6163,21 +6144,21 @@ def dash_package(*, mp4box, work_dir, temp_vvc, temp_aud, timing_d, timing_p, fr
         pre = None
         note(f"Não consegui corrigir o pré-roll do áudio ({type(e_).__name__}: {e_}); o vídeo pode ficar parado no início em alguns players.")
     if pre:
-        clog("INFO", f"Pre-roll removed: {pre['text']}")
+        clog("INFO", f"Pré-roll removido: {pre['text']}")
         sync_msg = None
     final_mp4.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(tmp_out), str(final_mp4))
     size = final_mp4.stat().st_size
     if sub_srt is not None and sidecar:
         side = [(max(0.0, x - lead["t0"]), y - lead["t0"], t_) for x, y, t_ in sub_cues if y - lead["t0"] > 0] if lead else sub_cues
-        clog("INFO", f"Subtitles saved next to the video: {sidecar_srt(final_mp4, side, lg).name}")
+        clog("INFO", f"Legenda salva ao lado do vídeo: {sidecar_srt(final_mp4, side, lg).name}")
     if sync_msg:
         if "AVISO CRÍTICO" in sync_msg:
             clog("ERROR", sync_msg)
             note(sync_msg)
         else:
             clog("INFO", sync_msg)
-    step("package", "done", f"{final_mp4.name} · {dash_fmt_size(size)}")
+    step("package", "done", f"{final_mp4.name} · {human(size, 1)}")
     progress("package", 1, force=True)
     return {"final_mp4": final_mp4, "size": size, "fps": fps, "delay_ms": delay_ms, "lead": lead, "lg": lg, "sub_cues": sub_cues,
             "sub_srt": sub_srt, "sub_mp4": sub_mp4, "sub_info": sub_info}
@@ -6187,7 +6168,7 @@ def cmd_dash_capture(a):
     try:
         import requests
     except ImportError:
-        raise Fail("dash-capture needs the 'requests' module: pip install requests")
+        raise Fail("dash-capture precisa do módulo 'requests': pip install requests")
     level = DASH_LOG_LEVELS[a.log_level]
     global VERBOSE
 
@@ -6198,7 +6179,7 @@ def cmd_dash_capture(a):
             console = Console(highlight=False)
         except ImportError:
             if sys.stdout.isatty():
-                print("Tip: install 'rich' (pip install rich) for the coloured status panel.")
+                print("Dica: instale o 'rich' (pip install rich) para o painel de estado colorido.")
 
     def clog(lv, msg):
         if DASH_LOG_LEVELS[lv] > level:
@@ -6217,10 +6198,9 @@ def cmd_dash_capture(a):
     if level >= 4:
         VERBOSE = True
     mp4box = find_mp4box(a.mp4box)
-    ffmpeg_bin = optional_tool("ffmpeg", a.ffmpeg)
     want_subs = bool(getattr(a, "subtitles", False))
     if a.thread_count < 1:
-        raise Fail("--thread-count must be >= 1.")
+        raise Fail("--thread-count deve ser >= 1.")
     set_steps(DASH_STEPS)
     set_stages(DASH_WEIGHTS)
 
@@ -6229,7 +6209,7 @@ def cmd_dash_capture(a):
     if requested.lower().endswith(".mp4"):
         requested = requested[:-4]
     if BAD_NAME.search(requested):
-        raise Fail("The name contains invalid characters.")
+        raise Fail("O nome contém caracteres inválidos.")
     tmp_root = Path(a.tmpdir).resolve() if a.tmpdir else save_dir
     n = 0
     while True:
@@ -6240,7 +6220,7 @@ def cmd_dash_capture(a):
             break
         n += 1
     if n:
-        note(f"'{requested}' already exists (MP4 or temporary folder); using '{name}'.")
+        note(f"'{requested}' já existe (MP4 ou pasta temporária); usando '{name}'.")
     save_dir.mkdir(parents=True, exist_ok=True)
     if work_dir.exists() and a.overwrite:
         safe_rmtree(work_dir)
@@ -6255,10 +6235,10 @@ def cmd_dash_capture(a):
     clog("INFO", RESPONSIBLE_USE)
     clog("INFO", f"Manifest: {a.mpd_url}")
     clog("INFO", f"Output: {out_mp4}")
-    clog("INFO", f"Temporary: {work_dir} (TTL {a.cleanup_after}s after processing)")
+    clog("INFO", f"Temporários: {work_dir} (TTL de {a.cleanup_after} s após o processamento)")
     if a.live_record_limit:
-        clog("INFO", f"Recording limit: {dash_fmt_dur(a.live_record_limit)}")
-    clog("INFO", "Press Ctrl+C (or send SIGTERM) to stop and package the MP4.")
+        clog("INFO", f"Limite de gravação: {dash_fmt_dur(a.live_record_limit)}")
+    clog("INFO", "Pressione Ctrl+C (ou envie SIGTERM) para parar e empacotar o MP4.")
 
     session = requests.Session()
     pool = max(16, a.thread_count * 2)
@@ -6268,7 +6248,7 @@ def cmd_dash_capture(a):
     session.headers["User-Agent"] = a.user_agent or f"dtv_tools/{__version__}"
     for h in a.header or []:
         if ":" not in h:
-            raise Fail(f"--header must be 'Name: value' (got {h!r}).")
+            raise Fail(f"--header deve ser 'Nome: valor' (recebi {h!r}).")
         k_, v_ = h.split(":", 1)
         session.headers[k_.strip()] = v_.strip()
     if a.proxy:
@@ -6380,18 +6360,18 @@ def cmd_dash_capture(a):
                 tracks, is_dynamic, skipped, minfo = parse_mpd_tasks(resp.content, a.mpd_url, str(work_dir), subs=want_subs)
                 st["dynamic"] = is_dynamic
                 if minfo["drm"]:
-                    raise Fail("The stream is protected (ContentProtection/DRM): it cannot be captured.")
+                    raise Fail("O stream é protegido (ContentProtection/DRM): não pode ser capturado.")
                 if not st["announced"]:
                     found = [k for k in DASH_KINDS if tracks[k]["meta"]]
-                    clog("INFO", f"{'Dynamic (live)' if is_dynamic else 'Static'} manifest: tracks found: {', '.join(found) or 'none'}")
+                    clog("INFO", f"Manifesto {'dinâmico (ao vivo)' if is_dynamic else 'estático'}: trilhas encontradas: {', '.join(found) or 'nenhuma'}")
                     if skipped:
-                        clog("WARN", "Only the first representation of each track is used. Ignored: " + ", ".join(skipped))
+                        clog("WARN", "Só a primeira representação de cada trilha é usada. Ignoradas: " + ", ".join(skipped))
                     if minfo["periods"] > 1:
-                        note(f"The manifest has {minfo['periods']} Periods; only the {'last' if is_dynamic else 'first'} one is captured.")
+                        note(f"O manifesto tem {minfo['periods']} Períodos; só o {'último' if is_dynamic else 'primeiro'} é capturado.")
                     for u in minfo["unsupported"]:
-                        note(f"Unsupported addressing, track ignored: {u}")
+                        note(f"Endereçamento não suportado, trilha ignorada: {u}")
                     if not tracks["vvc_base"]["meta"] or not tracks["lcevc_enh"]["meta"]:
-                        note("Video or LCEVC track not found in the manifest: no 4K output is possible without both.")
+                        note("Trilha de vídeo ou LCEVC não encontrada no manifesto: sem as duas não há saída 4K.")
                     st["announced"] = True
                     cap_t0[0] = time.time()
                     sub_meta = tracks["subtitle"]["meta"] if want_subs else None
@@ -6407,7 +6387,7 @@ def cmd_dash_capture(a):
                     ev(type="tracks", dynamic=bool(is_dynamic), limit=a.live_record_limit or 0, drm=False,
                        captured=[dict(m, kind=k, id=m["rep_id"]) for k in DASH_KINDS if (m := tracks[k]["meta"])],
                        extra=extra_ev)
-                    step("manifest", "done", f"{', '.join(found) or 'no tracks'}")
+                    step("manifest", "done", f"{', '.join(found) or 'sem trilhas'}")
                     step("capture", "running")
                 if is_dynamic and a.live_take_count > 0:
                     if st["live_start"] is None:
@@ -6416,7 +6396,7 @@ def cmd_dash_capture(a):
                         dropped = filter_from_start(tracks, st["live_start"])
                         if not st["live_logged"]:
                             st["live_logged"] = True
-                            clog("INFO", "Live: aligning the start on the latest common segment. Skipped: "
+                            clog("INFO", "Ao vivo: alinhando o início no último segmento comum. Descartados: "
                                  + ", ".join(f"{trk[k].tag} {c}" for k, c in dropped.items()))
                 for k in DASH_KINDS:
                     if tracks[k]["meta"]:
@@ -6456,12 +6436,12 @@ def cmd_dash_capture(a):
                         now = time.time()
                         if now - first_fail.setdefault((k, seg_key), now) > SEG_RETRY_SECONDS:
                             abandoned[k].add(seg_key)
-                            clog("WARN", f"Segment lost ({trk[k].tag}): {os.path.basename(seg_path)} unavailable for more than {SEG_RETRY_SECONDS}s ({err})")
+                            clog("WARN", f"Segmento perdido ({trk[k].tag}): {os.path.basename(seg_path)} indisponível por mais de {SEG_RETRY_SECONDS} s ({err})")
                         else:
                             blocked[k] = True
                             if (k, seg_key) not in failed_logged:
                                 failed_logged.add((k, seg_key))
-                                clog("DEBUG", f"Download failed {os.path.basename(seg_path)} ({k}): {err}; will retry")
+                                clog("DEBUG", f"Falha ao baixar {os.path.basename(seg_path)} ({k}): {err}; vou tentar de novo")
                         continue
                     if blocked[k]:
                         continue
@@ -6504,7 +6484,7 @@ def cmd_dash_capture(a):
                             if st["first_aud_sec"] is None:
                                 st["first_aud_sec"] = a_sec
                                 st_audio["expected_sec"] = a_sec
-                                clog("INFO", f"Audio sync point found at {a_sec:.3f}s (offset: {round((a_sec - st['first_vvc_sec']) * 1000)} ms)")
+                                clog("INFO", f"Ponto de sincronismo do áudio em {a_sec:.3f} s (deslocamento: {round((a_sec - st['first_vvc_sec']) * 1000)} ms)")
                                 st["has_audio"] = True
                                 journal.update(first_aud_sec=a_sec, has_audio=True)
                             
@@ -6557,7 +6537,7 @@ def cmd_dash_capture(a):
                                     now_ = time.time()
                                     if now_ - sst["first_fail"].setdefault(seg_key, now_) > SEG_RETRY_SECONDS:
                                         sst["lost"].add(seg_key)
-                                        clog("WARN", f"Subtitle segment lost: {os.path.basename(seg_path)} ({err})")
+                                        clog("WARN", f"Segmento de legenda perdido: {os.path.basename(seg_path)} ({err})")
                     except Exception as e_:
                         warn_throttled(f"Subtitles: {type(e_).__name__}: {e_}")
                 st["cleaned"] += cleanup_old_segments(ttl_files, a.cleanup_after)
@@ -6565,10 +6545,10 @@ def cmd_dash_capture(a):
                 heartbeat()
                 act = [t for t in trk.values() if t.active]
                 if a.live_record_limit and act and max(t.done_dur for t in act) >= a.live_record_limit:
-                    clog("INFO", "Recording limit reached (--live-record-limit).")
+                    clog("INFO", "Limite de gravação atingido (--live-record-limit).")
                     break
                 if not is_dynamic and act and not dl and all(len(t.done) == len(t.seen) for t in act):
-                    clog("INFO", "Static manifest: every segment was downloaded.")
+                    clog("INFO", "Manifesto estático: todos os segmentos foram baixados.")
                     break
             except Fail:
                 raise
@@ -6579,14 +6559,14 @@ def cmd_dash_capture(a):
                 st["errors"] += 1
                 warn_throttled(f"{type(e).__name__}: {e}")
                 if a.max_errors and consecutive >= a.max_errors:
-                    clog("ERROR", f"{consecutive} consecutive failures: stopping the capture (--max-errors).")
+                    clog("ERROR", f"{consecutive} falhas seguidas: parando a captura (--max-errors).")
                     st["stop_reason"] = "errors"
                     break
             time.sleep(a.live_wait_time)
     except KeyboardInterrupt:
         clog("WARN", "Interrupted, finishing...")
     finally:
-        post_set("Finishing the capture")
+        post_set("Finalizando a captura")
         executor.shutdown(wait=True, cancel_futures=True)
         merger.pump(final=True)
         f_vvc.close()
@@ -6594,24 +6574,24 @@ def cmd_dash_capture(a):
         f_tim.close()
 
     if st["stop_reason"] == "errors":
-        note("The capture stopped because of repeated failures; what was captured so far is packaged.")
+        note("A captura parou por falhas repetidas; o que foi capturado até aqui será empacotado.")
     # ---- summary
     for k in DASH_KINDS:
         t = trk[k]
         if t.active:
             missing = len(t.seen) - len(t.done)
-            clog("INFO", f"Downloaded {t.tag}: {len(t.done)}/{len(t.seen)} segments | {dash_fmt_dur(t.done_dur)}/{dash_fmt_dur(t.total_dur)} | {dash_fmt_size(t.bytes_total)}"
-                 + (f" | {missing} not downloaded" if missing else ""))
+            clog("INFO", f"Baixado {t.tag}: {len(t.done)}/{len(t.seen)} segmentos | {dash_fmt_dur(t.done_dur)}/{dash_fmt_dur(t.total_dur)} | {human(t.bytes_total, 1)}"
+                 + (f" | {missing} não baixados" if missing else ""))
     if merger.unpaired:
-        note(f"{merger.unpaired} frame(s) in the middle of the video had no LCEVC layer and were kept without enhancement (none was dropped).")
+        note(f"{merger.unpaired} quadro(s) no meio do vídeo não tinham camada LCEVC e foram mantidos sem enhancement (nenhum foi descartado).")
     if merger.dropped_tail:
-        clog("INFO", f"Tail: {merger.dropped_tail} frame(s) without an LCEVC pair at the end were discarded.")
-    clog("INFO", f"Captured: {merger.written} VVC frames (LCEVC in {merger.paired}/{merger.written}) | {st['cleaned']} .m4s removed by the TTL")
+        clog("INFO", f"Final: {merger.dropped_tail} quadro(s) sem par LCEVC no fim foram descartados.")
+    clog("INFO", f"Capturado: {merger.written} quadros VVC (LCEVC em {merger.paired}/{merger.written}) | {st['cleaned']} .m4s removidos pelo TTL")
     keep_tmp = a.keep_temp or not a.del_after_done
     if merger.written == 0:
-        step("capture", "error", "no video frame captured")
+        step("capture", "error", "nenhum quadro de vídeo capturado")
         stop_live()
-        raise Fail(f"No video frame captured. Temporary files kept in: {work_dir}")
+        raise Fail(f"No video frame captured. Arquivos temporários mantidos em: {work_dir}")
     step("capture", "done", f"{merger.written} frames")
     progress("capture", 1, force=True)
 
@@ -6620,32 +6600,32 @@ def cmd_dash_capture(a):
     journal.update(state="packaging")
     final_mp4 = unique_path(out_mp4, a.overwrite)
     if final_mp4 != out_mp4:
-        note(f"{out_mp4.name} appeared during the capture; saving as {final_mp4.name}.")
+        note(f"{out_mp4.name} apareceu durante a captura; salvando como {final_mp4.name}.")
     pk = dash_package(mp4box=mp4box, work_dir=work_dir, temp_vvc=temp_vvc, temp_aud=temp_aud, timing_d=timing_d, timing_p=timing_p,
                       frames=merger.written, has_audio=st["has_audio"], first_aud_sec=st["first_aud_sec"], sst=sst, want_subs=want_subs,
                       sub_fmt=getattr(a, "subtitle_format", "tx3g"), sidecar=getattr(a, "subtitle_sidecar", False),
                       keep_lead_in=getattr(a, "keep_lead_in", False), final_mp4=final_mp4, fps_hint=59.94, clog=clog, post_set=post_set, stop_live=stop_live)
     final_mp4, size, fps, delay_ms, lead = pk["final_mp4"], pk["size"], pk["fps"], pk["delay_ms"], pk["lead"]
-    lg, sub_cues, sub_srt, sub_mp4, sub_info = pk["lg"], pk["sub_cues"], pk["sub_srt"], pk["sub_mp4"], pk["sub_info"]
+    sub_cues, sub_srt, sub_mp4, sub_info = pk["sub_cues"], pk["sub_srt"], pk["sub_mp4"], pk["sub_info"]
 
-    rows = [["Frames", str(merger.written)], ["Frame rate", f"{fps} fps"], ["LCEVC", f"{merger.paired}/{merger.written}"],
-            ["Audio", "yes" if st["has_audio"] else "no"], ["Audio delay", f"{delay_ms} ms"]]
+    rows = [["Quadros", str(merger.written)], ["Frame rate", f"{fps} fps"], ["LCEVC", f"{merger.paired}/{merger.written}"],
+            ["Áudio", "sim" if st["has_audio"] else "não"], ["Atraso do áudio", f"{delay_ms} ms"]]
     if lead:
-        rows.append(["Trimmed start", lead["text"]])
+        rows.append(["Início aparado", lead["text"]])
     if want_subs:
         kinds = ([f"tx3g, {len(sub_cues)} legendas"] if sub_srt is not None else []) + ([f"stpp, {sub_info['kept']} segmentos"] if sub_mp4 is not None else [])
-        rows.append(["Subtitles", f"{sst['meta'].get('lang') or '?'} ({'; '.join(kinds)})" if kinds else "none"])
+        rows.append(["Legenda", f"{sst['meta'].get('lang') or '?'} ({'; '.join(kinds)})" if kinds else "nenhuma"])
     ev(type="result", out=str(final_mp4), outputs=[{"kind": "capture", "title": "capture (VVC + SEI LCEVC" + (" + MPEG-H)" if st["has_audio"] else ")"),
                                                     "path": str(final_mp4), "size": size}],
        notes=NOTES, rows=rows)
     journal.update(state="done", final=str(final_mp4))
     if keep_tmp:
-        clog("INFO", f"Temporary files kept in: {work_dir}")
+        clog("INFO", f"Arquivos temporários mantidos em: {work_dir}")
     else:
         n_files, n_bytes = dir_stats(work_dir)
-        post_set("Deleting the temporary files")
+        post_set("Apagando os arquivos temporários")
         if safe_rmtree(work_dir):
-            clog("INFO", f"Deleted: {work_dir} ({n_files} files, {dash_fmt_size(n_bytes)})")
+            clog("INFO", f"Apagado: {work_dir} ({n_files} arquivos, {human(n_bytes, 1)})")
     stop_live()
     return 0
 
@@ -6655,8 +6635,6 @@ def set_output_hook(fn):
     global _OUT_HOOK
     _OUT_HOOK = fn
 
-
-_set_out_hook = set_output_hook
 
 
 def cleanup_old_segments(files, ttl):
@@ -8236,7 +8214,6 @@ def cmd_recover(a):
         ev(type="result", out=str(src["folder"]), outputs=[info], notes=NOTES, rows=desc)
         return 0
     mp4box = find_mp4box(a.mp4box)
-    ffmpeg_bin = optional_tool("ffmpeg", a.ffmpeg)
     final = unique_path(out, a.overwrite)
     if final != out:
         note(f"{out.name} já existe; salvando como {final.name}.")

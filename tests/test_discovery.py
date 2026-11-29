@@ -44,7 +44,7 @@ def test_input_folder_is_never_searched(fake_tool, tmp_path, monkeypatch):
     monkeypatch.setattr(d, "CONFIG_PATH", tmp_path / "none.json")
     monkeypatch.setenv("PATH", os.devnull)
     monkeypatch.chdir(tmp_path / "videos")
-    with pytest.raises(d.Fail, match="not found"):
+    with pytest.raises(d.Fail, match="não encontrado"):
         d.find_tool("mp4box")
 
 
@@ -56,7 +56,7 @@ def test_bad_config_entry_is_reported_not_fatal(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", os.devnull)
     with pytest.raises(d.Fail):
         d.find_tool("mp4box")
-    assert any("does not exist" in n for n in d.NOTES)
+    assert any("não existe" in n for n in d.NOTES)
 
 
 def test_optional_tool(monkeypatch, tmp_path):

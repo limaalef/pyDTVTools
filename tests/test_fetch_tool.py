@@ -175,7 +175,7 @@ def test_lima_package_covers_the_four_programs_in_one_folder(server, tmp_path, m
     monkeypatch.setitem(d.TOOL_SOURCES["mpegh_decoder"]["assets"], d.source_platform_key(), dict(d._lima(r"win64-static-limaalef\.zip$"), github="o/r"))
     monkeypatch.setenv("DTV_GITHUB_API", base)
     env = dict(os.environ, DTV_GITHUB_API=base, PYTHONPATH=str(ROOT))
-    code = ("import sys,dtv_tools as d; d.TOOL_SOURCES['mpegh_decoder']['assets'][d.source_platform_key()]=dict(d._lima(r'win64-static-limaalef\.zip$'), github='o/r'); "
+    code = ("import sys,dtv_tools as d; d.TOOL_SOURCES['mpegh_decoder']['assets'][d.source_platform_key()]=dict(d._lima(r'win64-static-limaalef\\.zip$'), github='o/r'); "
             "sys.argv=['x','fetch-tool','mpegh_decoder','--accept-license','--dest',sys.argv[1],'--json']; sys.exit(d.main())")
     r = subprocess.run([sys.executable, "-c", code, str(tmp_path / "i")], capture_output=True, text=True, env=env, timeout=120)
     evs = [json.loads(x) for x in r.stdout.splitlines() if x.startswith("{")]
@@ -184,8 +184,43 @@ def test_lima_package_covers_the_four_programs_in_one_folder(server, tmp_path, m
     assert Path(res["dir"]).name == "ffmpeg-lcevc-mpegh"
 
 
-def test_catalog_for_windows_is_the_lima_package():
-    assert d.TOOL_SOURCES["mpegh_ui"]["assets"]["win64"]["github"] == "limaalef/ffmpeg-autobuild-lcevc-mpegh"
+def test_catalog_is_the_lima_package_on_win_linux_and_macos():
+    import re
+    names = {"win64": "ffmpeg-8.0-20261126-win64-static-limaalef.zip", "linux64": "ffmpeg-8.0-20261126-linux64-static-limaalef.tar.xz",
+             "macos-intel": "ffmpeg-8.0-20261126-macos-intel-limaalef.zip", "macos-arm64": "ffmpeg-8.0-20261126-macos-arm64-limaalef.zip"}
     for k in ("ffmpeg", "ffplay", "mpegh_ui", "mpegh_decoder"):
         assert set(d.TOOL_SOURCES[k]["provides"]) == {"ffmpeg", "ffplay", "mpegh_ui", "mpegh_decoder"}
-        assert d.TOOL_SOURCES[k]["assets"]["win64"]["asset"].endswith("limaalef\\.zip$")
+        for plat, name in names.items():
+            a = d.TOOL_SOURCES[k]["assets"][plat]
+            assert a["github"] == "limaalef/ffmpeg-autobuild-lcevc-mpegh" and re.search(a["asset"], name)
+            assert not any(re.search(a["asset"], n) for p2, n in names.items() if p2 != plat)
+
+
+@pytest.mark.parametrize("machine,plat,key", [("arm64", "darwin", "macos-arm64"), ("x86_64", "darwin", "macos-intel"), ("AMD64", "win32", "win64"),
+                                              ("x86_64", "linux", "linux64"), ("aarch64", "linux", "linuxarm64")])
+def test_platform_keys(monkeypatch, machine, plat, key):
+    import platform
+    monkeypatch.setattr(platform, "machine", lambda: machine)
+    monkeypatch.setattr(d.sys, "platform", plat)
+    assert d.source_platform_key() == key
+
+
+def test_checksums_file_asset_is_used_when_there_is_no_digest(server, monkeypatch):
+    root, base = server
+    api = root / "repos" / "o" / "r" / "releases"
+    api.mkdir(parents=True)
+    (root / "SHA256SUMS.txt").write_text(f"{'a' * 64}  other.zip\n{'c' * 64}  pkg-linux64-static-limaalef.tar.xz\n")
+    (api / "latest").write_text(json.dumps({"tag_name": "t", "assets": [
+        {"name": "pkg-linux64-static-limaalef.tar.xz", "browser_download_url": f"{base}/p.tar.xz"},
+        {"name": "SHA256SUMS.txt", "browser_download_url": f"{base}/SHA256SUMS.txt"}]}))
+    monkeypatch.setenv("DTV_GITHUB_API", base)
+    assert d.resolve_github_asset("o/r", r"linux64-static-limaalef\.tar\.xz$", 10)[1] == "c" * 64
+
+
+def test_package_without_ffplay_still_installs(server, tmp_path):
+    root, base = server
+    sha = make_zip(root / "nofp.zip", {f"ffmpeg{EXE}": "x", f"mpeghDecoder{EXE}": "x"})
+    rc, evs, err = run("ffplay", "--url", f"{base}/nofp.zip", "--sha256", sha, "--accept-license", "--dest", str(tmp_path / "i"))
+    assert rc == 0, err
+    res = next(e for e in evs if e["type"] == "result")["installed"]
+    assert res["path"] == "" and set(res["found"]) == {"ffmpeg", "mpegh_decoder"}

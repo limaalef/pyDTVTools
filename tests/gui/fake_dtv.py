@@ -106,7 +106,7 @@ def main():
         run_steps(T.MP_SCAN_STEPS, {"prepare": 65, "scene": 30, "catalog": 5}, delay=0.02)
         s = scan_audio(); ev(type="result", out="", outputs=[], scan=s, notes=s["warnings"]); return 0
     if cmd == "mp4-cut" and "--list-idr" in a:
-        ev(type="begin", command=CMD, steps=[{"id": "read", "label": "Read the keyframe table", "weight": 8}])
+        ev(type="begin", command=CMD, steps=[{"id": "read", "label": "Ler a tabela de quadros-chave", "weight": 8}])
         CUR.update(stage="read", start=0.0, w=8)
         step("read", "running"); time.sleep(0.2)
         idr = [{"time": round(i * 2.0 + (0.04 if i % 7 == 0 else 0), 3), "frame": i * 120, "kind": "IDR"} for i in range(0, 750)]

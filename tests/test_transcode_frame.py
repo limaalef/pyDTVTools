@@ -237,3 +237,22 @@ def test_the_cap_really_limits_the_bitrate(tmp_path, enc, args, cap):
                                          capture_output=True, text=True).stdout) / 1e6
     assert rates[0] > cap * 4                                          # without a cap the clip is far above the limit
     assert rates[cap] < cap * 1.4, rates                               # with it, close to (or under) the cap: an average over 3 s is approximate
+
+
+@need_ffmpeg
+def test_frame_preview_decodes_once_and_retones_from_the_cache(hdr_mp4, tmp_path):
+    pytest.importorskip("numpy")
+    Image = pytest.importorskip("PIL.Image")
+    cache, o1, o2 = tmp_path / "cache", tmp_path / "p1.png", tmp_path / "p2.png"
+    r1 = run("frame-preview", hdr_mp4, "--time", "0.4", "--width", "160", "--cache-dir", cache, "-o", o1, "--json")
+    assert r1.returncode == 0, r1.stderr + r1.stdout
+    assert Image.open(o1).size == (160, 90)
+    assert len(list(cache.glob("fp_*.png"))) == 1 and '"cached":false' in r1.stdout
+    r2 = run("frame-preview", hdr_mp4, "--time", "0.4", "--width", "160", "--cache-dir", cache, "-o", o2, "--tonemap", "clip", "--exposure", "-1", "--json")
+    assert r2.returncode == 0, r2.stderr + r2.stdout
+    assert '"cached":true' in r2.stdout and len(list(cache.glob("fp_*.png"))) == 1      # no second decoding
+    assert o1.read_bytes() != o2.read_bytes()                                                # another look from the same decoded frame
+    a1, a2 = Image.open(o1).convert("L").resize((1, 1)).getpixel((0, 0)), Image.open(o2).convert("L").resize((1, 1)).getpixel((0, 0))
+    assert a2 < a1                                                                           # -1 EV is darker
+    r3 = run("frame-preview", hdr_mp4, "--frame", "3", "--width", "160", "--cache-dir", cache, "-o", tmp_path / "p3.png")
+    assert r3.returncode == 0 and len(list(cache.glob("fp_*.png"))) == 2                     # another frame, another cache entry

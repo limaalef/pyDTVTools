@@ -109,7 +109,7 @@ def test_ts_tv3_timing_from_real_pts_and_resume(tv3_ts, tmp_path):
     rc, text = _run(h, "ts-tv3", ts, "--outdir", out, "--outputs", "single", "--keep-temp", "--no-color", "--overwrite")
     assert "reaproveitado" in text                                              # same source + parameters: checkpoint reused
     rc, text = _run(h, "ts-tv3", ts, "--outdir", out, "--outputs", "single", "--keep-temp", "--no-color", "--overwrite", "--fps", "30")
-    assert "discarding the old intermediate files" in text                     # parameters changed: checkpoint thrown away
+    assert "descartando os arquivos intermediários antigos" in text                     # parameters changed: checkpoint thrown away
 
 
 @need_mp4box

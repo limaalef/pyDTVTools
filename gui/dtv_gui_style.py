@@ -228,14 +228,6 @@ class AccentButton(QPushButton):
         p.end()
 
 
-class DangerButton(AccentButton):
-    """Mesmo botão de destaque, em vermelho (parar/cancelar uma execução em andamento)."""
-
-    def base_color(self, pal: QPalette) -> QColor:
-        dark = pal.color(QPalette.ColorRole.Window).lightness() < 128
-        return QColor("#e5484d" if dark else "#c42b1c")
-
-
 def apply_fluent(app: QApplication):
     """Chamar logo depois de criar o QApplication."""
     app.setStyle(FluentStyle(app.style().name()))

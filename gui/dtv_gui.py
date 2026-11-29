@@ -27,11 +27,10 @@ import re  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSettings, QSize, QStandardPaths, Qt, QTime, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette, QPen  # noqa: E402
-from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,  # noqa: E402
+from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette  # noqa: E402
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,  # noqa: E402
                                QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-                               QMessageBox, QPushButton, QRadioButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter,
-                               QStackedWidget, QStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTimeEdit, QTreeWidget,
+                               QMessageBox, QPushButton, QRadioButton, QScrollArea, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTimeEdit, QTreeWidget,
                                QTreeWidgetItem, QVBoxLayout, QWidget, QListWidget, QListWidgetItem, QFileDialog, QInputDialog, QMenu)
 
 import cutmath  # noqa: E402
@@ -43,7 +42,7 @@ from dtv_gui_runner import PROTOCOL, Job, Runner, core_fingerprint, hide_console
 from dtv_gui_style import AccentButton, FluentStyle, accent_of, apply_backdrop, apply_fluent, mica_supported  # noqa: E402
 from dtv_gui_widgets import FormLayout as QFormLayout  # noqa: E402,F811  (formulários com o texto centralizado na linha)
 from dtv_gui_widgets import (CardBox, WheelGuard, svg_icon, fit_view, AvailabilityChart, Collapsible, Colors, CutTimeline, FileEdit, ImagePreview, ItemList,  # noqa: E402
-                             SpeakerDiagram, StatusIcon, TaskPanel, TracksChart, fmt_clock, fmt_hms, human, muted_label, mix, ActionBar, ContentFrame, set_px, tone)
+                             SpeakerDiagram, StatusIcon, TaskPanel, TracksChart, fmt_clock, fmt_hms, muted_label, mix, ActionBar, ContentFrame, set_px, tone)
 
 
 def left(*widgets) -> QHBoxLayout:
@@ -1104,7 +1103,7 @@ class CutPage(Page):
 
     def _play_error(self, msg):
         low = msg.lower()
-        if "ffplay not found" in low or "ffplay" in low and "not found" in low:
+        if "ffplay" in low and ("not found" in low or "não encontrado" in low):
             msg = "ffplay não encontrado. Informe o caminho dele na tela Ferramentas."
         self.show_error("Prévia: " + (msg.strip().splitlines()[0] if msg.strip() else "falha ao reproduzir"))
 

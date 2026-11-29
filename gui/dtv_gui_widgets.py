@@ -9,7 +9,6 @@ from __future__ import annotations
 import bisect
 import math
 import os
-import re
 import sys
 import time
 
@@ -18,9 +17,8 @@ from dtv_gui_style import RADIUS, AccentButton, accent_of, on_color, set_compact
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, QSize, QSettings, Qt, QTimer, QUrl, Signal, QProcess
 from PySide6.QtGui import (QTextCursor, QTextOption, QColor, QDesktopServices, QFont, QFontDatabase, QFontMetrics, QGuiApplication, QPainter,
                            QPainterPath, QPalette, QPen, QPixmap, QIcon)
-from PySide6.QtWidgets import (QAbstractButton, QStyledItemDelegate, QStyleOptionViewItem, QAbstractItemView, QAbstractSpinBox, QApplication, QFormLayout, QTableWidget, QScrollArea, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
-                               QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-                               QPlainTextEdit, QProgressBar, QPushButton, QSizePolicy, QStyle, QTabWidget, QToolButton,
+from PySide6.QtWidgets import (QAbstractButton, QStyledItemDelegate, QStyleOptionViewItem, QAbstractItemView, QAbstractSpinBox, QApplication, QFormLayout, QTableWidget, QScrollArea, QComboBox, QFileDialog, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+                               QProgressBar, QPushButton, QSizePolicy, QStyle, QTabWidget, QToolButton,
                                QTextEdit, QToolTip, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 

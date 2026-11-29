@@ -22,7 +22,7 @@ def run_json(*args, timeout=120):
 def test_doctor_stream_is_pure_jsonl():
     p, ev = run_json("doctor")
     assert ev[0]["type"] == "hello" and ev[0]["protocol"] == 2
-    assert ev[1]["type"] == "begin" and ev[1]["steps"][0] == {"id": "check", "label": "Check the external programs", "weight": 100}
+    assert ev[1]["type"] == "begin" and ev[1]["steps"][0] == {"id": "check", "label": "Verificar os programas externos", "weight": 100}
     res = ev[-1]
     assert res["type"] == "result" and res["command"] == "doctor" and res["protocol"] == 2 and "features" in res
     assert all("type" in e for e in ev)
