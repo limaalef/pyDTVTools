@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from collections import deque
 
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
-from dtv_gui_style import DangerButton
 from dtv_gui_widgets import CardBox, Colors, fmt_hms, human, muted_label
 
 KIND_NAME = {"vvc_base": "Vídeo VVC", "lcevc_enh": "Camada LCEVC", "audio": "Áudio", "subtitle": "Legenda", "other": "Outra trilha"}
@@ -280,8 +279,6 @@ class Tile(QFrame):
 
 # ───────────────────────────── o cartão ─────────────────────────────
 class DashLiveCard(CardBox):
-    stopRequested = Signal()
-
     def __init__(self, parent=None):
         super().__init__("Captura em andamento", parent)
         self.dynamic = True
@@ -292,10 +289,6 @@ class DashLiveCard(CardBox):
         self.badge.set_state("idle", "Conectando…")
         top.addWidget(self.badge)
         top.addStretch(1)
-        self.stop_btn = DangerButton("Parar e empacotar")
-        self.stop_btn.setMinimumWidth(176)
-        self.stop_btn.clicked.connect(self._stop)
-        top.addWidget(self.stop_btn)
         self.body.addLayout(top)
         tiles = QHBoxLayout()
         tiles.setSpacing(28)
@@ -325,9 +318,6 @@ class DashLiveCard(CardBox):
         self.badge.set_state("idle", "Lendo o manifesto…")
         for t in (self.t_rec, self.t_frames, self.t_rate, self.t_err):
             t.set("—")
-        self.stop_btn.setText("Parar e empacotar")
-        self.stop_btn.setEnabled(True)
-        self.stop_btn.setVisible(True)
         self.setVisible(True)
 
     def set_tracks(self, info: dict):
@@ -350,7 +340,6 @@ class DashLiveCard(CardBox):
     def set_live(self, s: dict):
         if s.get("phase") == "post":
             self.badge.set_state("post", "EMPACOTANDO")
-            self.stop_btn.setVisible(False)
             return
         rec = fmt_hms(s.get("recorded", 0))
         self.t_rec.set(rec + (f" / {fmt_hms(s['limit'])}" if s.get("limit") else ""))
@@ -366,7 +355,6 @@ class DashLiveCard(CardBox):
                 row.set_live(t, self.dynamic)
 
     def finish(self, ok: bool, stopped: bool):
-        self.stop_btn.setVisible(False)
         if ok:
             self.badge.set_state("ok", "CONCLUÍDA")
         elif stopped:
@@ -379,8 +367,3 @@ class DashLiveCard(CardBox):
                 r.stat.setText(f"Finalizado · {int(last.get('done', 0))}/{int(last.get('seen', 0))} seg · {human(last.get('bytes', 0))}")
             else:
                 r.stat.setText("Sem dados")
-
-    def _stop(self):
-        self.stop_btn.setText("Parando…")
-        self.stop_btn.setEnabled(False)
-        self.stopRequested.emit()

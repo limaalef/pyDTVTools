@@ -90,13 +90,18 @@ def set_px(w: QWidget, px: int, weight=None):
     w.setFont(f)
 
 
+def lift(window: QColor, t: float) -> float:
+    """Em fundo claro o texto esmaecido perde legibilidade mais rápido que em fundo escuro: aproxima a mistura do texto pleno."""
+    return t + (1 - t) * 0.5 if window.lightness() > 140 else t
+
+
 def tone(w: QWidget, t: float):
     """Cor do texto = mistura do texto normal com o fundo (t=1 texto pleno; ~0.77 secundário; ~0.63 apagado), recalculada ao trocar o tema."""
     def apply():
         pal = QApplication.palette()
         R = QPalette.ColorRole
         p = w.palette()
-        p.setColor(R.WindowText, mix(pal.color(R.WindowText), pal.color(R.Window), t))
+        p.setColor(R.WindowText, mix(pal.color(R.WindowText), pal.color(R.Window), lift(pal.color(R.Window), t)))
         w.setPalette(p)
     apply()
     w._tone_apply = apply
@@ -129,7 +134,7 @@ class Colors:
         self.window = pal.color(R.Window)
         self.bg = pal.color(R.Base)
         self.fg = pal.color(R.Text)
-        self.muted = mix(self.fg, self.bg, 0.55)
+        self.muted = mix(self.fg, self.bg, lift(self.bg, 0.55))
         self.grid = mix(self.fg, self.bg, 0.13)
         self.border = mix(self.fg, self.window, 0.22)
         self.accent = pal.color(R.Highlight)
@@ -193,7 +198,7 @@ class MutedLabel(QLabel):
     def _recolor(self):
         self._busy = True
         pal = self.palette()
-        pal.setColor(QPalette.ColorRole.WindowText, mix(pal.color(QPalette.ColorRole.WindowText), pal.color(QPalette.ColorRole.Window), 0.62))
+        pal.setColor(QPalette.ColorRole.WindowText, mix(pal.color(QPalette.ColorRole.WindowText), pal.color(QPalette.ColorRole.Window), lift(pal.color(QPalette.ColorRole.Window), 0.62)))
         self.setPalette(pal)
         self._busy = False
 
@@ -221,8 +226,18 @@ class CardBox(QFrame):
         self.head = QLabel(title, self)                  # com o pai desde a criação: um widget sem pai que é mostrado vira uma janela que pisca
         self.head.setWordWrap(False)
         set_px(self.head, 14, QFont.Weight.DemiBold)     # título do cartão: 14 px seminegrito
-        lay.addWidget(self.head)
+        self.note = QLabel("", self)                     # nota à direita do título (13 px, apagada)
+        self.note.setWordWrap(True)
+        self.note.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        set_px(self.note, 13)
+        tone(self.note, 0.63)
+        hr = QHBoxLayout()
+        hr.setSpacing(16)
+        hr.addWidget(self.head)
+        hr.addWidget(self.note, 1)
+        lay.addLayout(hr)
         self.head.setVisible(bool(title))
+        self.note.setVisible(False)
         self.body = QVBoxLayout()
         self.body.setSpacing(12)
         if expand:
@@ -230,6 +245,10 @@ class CardBox(QFrame):
         else:
             lay.addLayout(self.body)
             lay.addStretch(1)                # cartões esticados pelo vizinho mantêm o conteúdo no topo
+
+    def set_note(self, text: str):
+        self.note.setText(text)
+        self.note.setVisible(bool(text))
 
     def form(self, label_w: int = 0) -> QFormLayout:
         f = FormLayout(label_w=label_w)
@@ -332,7 +351,7 @@ class ActionBar(QWidget):
         pal = QApplication.palette()
         R = QPalette.ColorRole
         c = Colors(self.hint)
-        col = {"warn": QColor("#fce100") if c.dark else QColor("#9d5d00"), "err": c.err}.get(self._kind) or mix(pal.color(R.WindowText), pal.color(R.Window), 0.63)
+        col = {"warn": QColor("#fce100") if c.dark else QColor("#9d5d00"), "err": c.err}.get(self._kind) or mix(pal.color(R.WindowText), pal.color(R.Window), lift(pal.color(R.Window), 0.63))
         p = self.hint.palette()
         p.setColor(R.WindowText, col)
         self.hint.setPalette(p)
@@ -356,25 +375,7 @@ class ActionBar(QWidget):
 
 
 class ContentFrame(QWidget):
-    """Área de conteúdo à direita do menu: camada própria com o canto superior esquerdo arredondado (8 px) e uma linha fina no topo e à esquerda."""
-
-    def paintEvent(self, _):
-        dark = self.palette().color(QPalette.ColorRole.Window).lightness() < 128
-        r = QRectF(self.rect()).adjusted(0.5, 0.5, 0.5, 0.5)
-        path = QPainterPath()
-        rad = 8.0
-        path.moveTo(r.left(), r.bottom())
-        path.lineTo(r.left(), r.top() + rad)
-        path.arcTo(r.left(), r.top(), 2 * rad, 2 * rad, 180, -90)
-        path.lineTo(r.right(), r.top())
-        path.lineTo(r.right(), r.bottom())
-        path.closeSubpath()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(QColor(255, 255, 255, 22) if dark else QColor(0, 0, 0, 20), 1))
-        p.setBrush(QColor(0, 0, 0, 34) if dark else QColor(255, 255, 255, 140))
-        p.drawPath(path)
-        p.end()
+    """Área de conteúdo à direita do menu. Sem camada própria: tem o mesmo fundo do menu e da janela, sem linha separando."""
 
 
 def svg_icon(path, normal: QColor, selected: QColor, size: int = 18) -> QIcon:
@@ -572,7 +573,7 @@ class CollapseHeader(QAbstractButton):
             w = fm.horizontalAdvance(txt)
             p.save()
             p.setFont(f)
-            p.setPen(mix(fg, self.palette().color(QPalette.ColorRole.Window), 0.63))
+            p.setPen(mix(fg, self.palette().color(QPalette.ColorRole.Window), lift(self.palette().color(QPalette.ColorRole.Window), 0.63)))
             p.drawText(QRectF(right - w, 0, w, self.height()), int(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight), txt)
             p.restore()
             right -= w + 12
@@ -1228,11 +1229,6 @@ class ImagePreview(Card):
             w, h = self._img.width() * k, self._img.height() * k
             p.drawImage(QRectF(r.center().x() - w / 2, r.center().y() - h / 2, w, h), self._img)
         if self._loading:
-            veil = QColor(c.bg)
-            veil.setAlpha(170 if self._img is not None else 0)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(veil)
-            p.drawRect(self.rect().adjusted(1, 1, -1, -1))
             p.setRenderHint(QPainter.RenderHint.Antialiasing)
             d = 30
             cx, cy = self.width() / 2, self.height() / 2 - 8

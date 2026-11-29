@@ -879,7 +879,7 @@ class CutPage(Page):
         wl.setContentsMargins(0, 0, 0, 0)
         wl.setSpacing(10)
         gt = CardBox("Linha do tempo")
-        #gt.set_note("Arraste sobre a linha do tempo para preencher início e fim. As barras azuis são os pontos de corte válidos.")
+        gt.set_note("Arraste sobre a linha do tempo para preencher início e fim. As barras azuis são os pontos de corte válidos.")
         tl = gt.body
         self.timeline = CutTimeline()
         tl.addWidget(self.timeline)
@@ -1292,18 +1292,21 @@ class TranscodePage(Page):
         for t, v in (("Automático", "auto"), ("MP4", "mp4"), ("MKV", "mkv")):
             self.container.addItem(t, v)
         self.size = QLineEdit()
-        self.size.setPlaceholderText("Automático (medido pelo LCEVC)  ex.: 3840x2160")
+        self.size.setPlaceholderText("Automático  ex.: 3840x2160")
         self.nolcevc = QCheckBox("A fonte não tem LCEVC (arquivo HDR10 comum)")
         self.limit = self.spin(0, 86400, 0, 5, special="Arquivo inteiro", suffix=" s")
-        fv.addRow("Codificador", self.encoder)
         self.crf_lb = QLabel("Qualidade (CRF)")
-        fv.addRow(self.crf_lb, self.crf)
         self.maxrate = self.spin(0, 500, 0, 1, 1, special="Sem limite", suffix=" Mbps")
-        fv.addRow("Limite de bitrate (pico)", self.maxrate)
         self._encoder_changed()                                      # agora que o campo existe: dica com a referência do codec
-        fv.addRow("Velocidade (preset)", self.preset)
-        fv.addRow("Contêiner", self.container)
-        fv.addRow("Tamanho de saída", self.size)
+        grid = QHBoxLayout()                                         # duas colunas de campos lado a lado
+        grid.setSpacing(24)
+        for rows in ((("Codificador", self.encoder), ("Limite de bitrate", self.maxrate), ("Contêiner", self.container)),
+                     ((self.crf_lb, self.crf), ("Velocidade (preset)", self.preset), ("Tamanho de saída", self.size))):
+            col = QFormLayout(label_w=118)
+            for lb, fld in rows:
+                col.addRow(lb, fld)
+            grid.addLayout(col, 1)
+        fv.addRow(grid)
         fv.addRow("Codificar apenas os primeiros", self.limit)
         fv.addRow("", self.nolcevc)
         self.nosubs = QCheckBox("Remover as legendas da origem (por padrão elas são copiadas para o MP4)")
@@ -2073,8 +2076,8 @@ class DashPage(Page):
         self.url = QLineEdit()
         self.url.setPlaceholderText("https://…/manifest.mpd")
         self.url.setClearButtonEnabled(True)
-        out_card, fo = self.group("Saída", 150)
-        sub_card, fs = self.group("Legenda", 150)
+        out_card, fo = self.group("Saída", 120)
+        sub_card, fs = self.group("Legenda", 120)
         self.save_dir = FileEdit("dir", placeholder="Pasta onde o MP4 será salvo", key="dash_out")
         movies = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.MoviesLocation)
         self.save_dir.setText(movies or str(Path.home()))
@@ -2096,25 +2099,28 @@ class DashPage(Page):
         fo.addRow("Duração máxima", self.limit)
         self.overwrite = QCheckBox("Substituir arquivo existente")
         fo.addRow("", self.overwrite)
-        self.subs = QCheckBox("Gravar a legenda do stream no MP4 (quando houver)")
+        self.subs = QCheckBox("Gravar a legenda do stream (se houver)")
         self.subs.setToolTip("Grava a primeira faixa de legenda do manifesto (TTML/stpp), alinhada ao vídeo. A escolha fica salva para as próximas capturas.")
         fs.addRow("", self.subs)
         self.sub_fmt = QComboBox()
-        self.sub_fmt.addItem("tx3g (compatível: players, TVs, servidores de mídia)", "tx3g")
-        self.sub_fmt.addItem("stpp (TTML original: só players DASH)", "stpp")
+        self.sub_fmt.addItem("tx3g (mais compatível)", "tx3g")
+        self.sub_fmt.addItem("stpp (compatível com players DASH)", "stpp")
         self.sub_fmt.addItem("Ambos", "both")
         self.sub_fmt.setToolTip("O TTML (stpp) dentro do MP4 quase nenhum player lê. O tx3g (mov_text) é lido pelo ffmpeg, VLC, mpv, QuickTime, a maioria das TVs e Plex/Jellyfin/Emby; perde só posição e cor.")
-        self.sub_srt = QCheckBox("Salvar também um arquivo .srt ao lado do vídeo")
+        self.sub_srt = QCheckBox("Salvar também um arquivo .srt")
         fs.addRow("Formato da legenda", self.sub_fmt)
         fs.addRow("", self.sub_srt)
         self.sub_status = muted_label("")
         self.sub_status.setWordWrap(True)
         fs.addRow("", self.sub_status)
-        for c in (g, out_card, sub_card):
-            lay.addWidget(c)
+        lay.addWidget(g)
+        pair = QHBoxLayout()                                           # Saída e Legenda lado a lado, 50/50
+        pair.setSpacing(16)
+        pair.addWidget(out_card, 1)
+        pair.addWidget(sub_card, 1)
+        lay.addLayout(pair)
         self.stream_cards = (g, out_card, sub_card)
         self.live = DashLiveCard()
-        self.live.stopRequested.connect(lambda: self.win.runner.stop(False))
         lay.addWidget(self.live)
 
         adv = Collapsible("Avançado: rede, cabeçalhos e limpeza")
@@ -2254,13 +2260,24 @@ class DashPage(Page):
         self.update_buttons()
 
     def set_running(self, on: bool, label: str = ""):
-        pass                                  # a captura tem o próprio botão de parar no cartão ao vivo: nada de Parar/Forçar na barra
+        # na barra só existe "Parar e empacotar" (a parada forçada fica no painel de atividades)
+        self.bar.stop.setVisible(on)
+        if on:
+            self.bar.stop.setText("Parar e empacotar")
+            self.bar.stop.setEnabled(True)
+
+    def _stop_clicked(self):
+        self.bar.stop.setText("Parando…")
+        self.bar.stop.setEnabled(False)
+        self.win.runner.stop(False)
 
     def handle_tracks(self, job, d):
         self.live.set_tracks(d)
 
     def handle_live(self, job, d):
         self.live.set_live(d)
+        if d.get("phase") == "post":
+            self.bar.stop.setVisible(False)
         self.win.panel.set_live_hint("Empacotando…" if d.get("phase") == "post" else "Gravando ao vivo" if self.live.dynamic else "Baixando")
 
     def handle_finished(self, job, code, ok):
