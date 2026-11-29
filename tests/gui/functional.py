@@ -9,7 +9,9 @@ from PySide6.QtCore import QEventLoop, QTimer, QSettings, Qt
 import dtv_gui_runner as R
 FAKE = os.path.join(ROOT, "tests", "gui", "fake_dtv.py")
 REAL = R.program_and_prefix
+os.environ["DTV_LOG_DIR"] = os.path.join(cfg, "logs")
 import dtv_gui as G
+G.logs.start("teste", "0")
 QSettings.setPath(QSettings.Format.NativeFormat, QSettings.Scope.UserScope, cfg)
 app = G.make_app(["x"])
 QSettings().setValue("update/auto", False)       # os testes não consultam a internet (verificação de atualização desligada)
@@ -650,6 +652,9 @@ if _sh.which("ffmpeg"):
         check("prévia: sem arquivo a imagem some", fp.preview._img is None)
         wf.close()
         R.program_and_prefix = FAKE
+_lg = G.logs.current_path().read_text(encoding="utf-8")
+check("registro: a sessão gravou cabeçalho, comandos e o fim das tarefas", "SESSAO" in _lg and "comando:" in _lg and "fim: código" in _lg)
+check("registro: o menu Ajuda tem o relatório de diagnóstico", any(a_.text().startswith("Salvar relatório") for a_ in w.findChildren(G.QAction)))
 check("nenhuma janela extra apareceu durante todo o teste: %s" % sorted(set(_flash)), not _flash)
 R.program_and_prefix = REAL
 print("RESULTADO:", sum(ok), "/", len(ok))

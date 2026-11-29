@@ -15,7 +15,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import time
+
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QTimer, Signal
+
+import dtv_gui_logs as logs
 
 PROTOCOL = 2     # versão do protocolo que esta interface entende
 
@@ -85,8 +89,10 @@ class Runner(QObject):
     HELLO_TIMEOUT_MS = 15000     # sem nenhum evento neste prazo, o registro avisa e mostra o comando para rodar à mão
     TERM_GRACE_MS = 4000
 
-    def __init__(self, env_extra: dict | None = None, parent=None):
+    def __init__(self, env_extra: dict | None = None, parent=None, name: str = "main"):
         super().__init__(parent)
+        self.name = name                       # identifica o executor no registro (main, bg, ...)
+        self._t_job = 0.0
         self.env_extra = dict(env_extra or {})
         self._proc: QProcess | None = None
         self._jobs: list[Job] = []
@@ -176,6 +182,8 @@ class Runner(QObject):
         self.jobStarted.emit(self._i, len(self._jobs), job)
         prog, prefix = program_and_prefix()
         argv = prefix + [str(a) for a in job.args] + ["--json", "--control"]
+        self._t_job = time.monotonic()
+        logs.job_started(self.name, job, [prog] + argv)
         self._watch.start(self.HELLO_TIMEOUT_MS)
         proc.start(prog, argv)
 
@@ -212,6 +220,7 @@ class Runner(QObject):
         for raw in lines:
             if raw.strip():
                 self._errtail = (self._errtail + [raw.decode("utf-8", "replace").rstrip("\r")])[-6:]
+                logs.stderr_line(self.name, self._errtail[-1])
                 if job is not None:
                     self.logLine.emit(job, self._errtail[-1])
 
@@ -223,9 +232,11 @@ class Runner(QObject):
             ev = json.loads(line)
             t = ev["type"]
         except (ValueError, KeyError, TypeError):
+            logs.event_line(self.name, "raw", line)
             self.logLine.emit(job, line)        # algo que não é evento (ex.: uma biblioteca escrevendo no stdout)
             return
         self._seen.add(t)
+        logs.event_line(self.name, t, line)
         if t == "hello":
             self._watch.stop()
             if ev.get("protocol") != PROTOCOL:
@@ -296,6 +307,8 @@ class Runner(QObject):
         self._hard.stop()
         self._watch.stop()
         job = self.current_job()
+        if job is not None:
+            logs.job_finished(self.name, job, code, time.monotonic() - self._t_job)
         proc, self._proc = self._proc, None
         if proc is not None:
             proc.deleteLater()

@@ -24,10 +24,11 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--cli":
 import json  # noqa: E402
 import time  # noqa: E402
 import re  # noqa: E402
+from datetime import datetime  # noqa: E402
 from pathlib import Path  # noqa: E402
 
-from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSettings, QSize, QStandardPaths, Qt, QTime, QTimer, Signal  # noqa: E402
-from PySide6.QtGui import QAction, QActionGroup, QColor, QFont, QGuiApplication, QIcon, QPainter, QPalette  # noqa: E402
+from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSettings, QSize, QStandardPaths, Qt, QTime, QTimer, QUrl, Signal  # noqa: E402
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter, QPalette  # noqa: E402
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,  # noqa: E402
                                QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPushButton, QRadioButton, QScrollArea, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTimeEdit, QTreeWidget,
@@ -38,6 +39,7 @@ from dtv_gui_notify import Notifier, summarize
 from dtv_gui_presets import PresetStore  # noqa: E402
 from dtv_gui_dash import DashLiveCard  # noqa: E402
 from dtv_gui_update import build_dialog as build_update_dialog, due as update_due, worth_showing as update_worth  # noqa: E402
+import dtv_gui_logs as logs  # noqa: E402
 from dtv_gui_runner import PROTOCOL, Job, Runner, core_fingerprint, hide_console, program_and_prefix  # noqa: E402
 from dtv_gui_style import AccentButton, FluentStyle, accent_of, apply_backdrop, apply_fluent, mica_supported  # noqa: E402
 from dtv_gui_widgets import FormLayout as QFormLayout  # noqa: E402,F811  (formulários com o texto centralizado na linha)
@@ -1956,7 +1958,7 @@ class FramePage(Page):
         self._pv_timer.setSingleShot(True)
         self._pv_timer.setInterval(350)                    # junta as mudanças seguidas (digitar, girar o botão do campo) numa só
         self._pv_timer.timeout.connect(self._pv_start)
-        self.fp_runner = Runner(self.win.runner.env_extra, self)       # a prévia não usa o painel de tarefas
+        self.fp_runner = Runner(self.win.runner.env_extra, self, name="frame")       # a prévia não usa o painel de tarefas
         self.fp_runner.resultReady.connect(lambda job, res: self._pv_result(res))
         self.fp_runner.errorReported.connect(lambda job, msg: self._pv_error(msg))
         self.fp_runner.jobFinished.connect(lambda *_: self._pv_finished())
@@ -2124,14 +2126,14 @@ class DashPage(Page):
         self.sub_status.setWordWrap(True)
         fs.addRow("", self.sub_status)
         lay.addWidget(g)
+        self.live = DashLiveCard()
+        lay.addWidget(self.live)
         pair = QHBoxLayout()                                           # Saída e Legenda lado a lado, 50/50
         pair.setSpacing(16)
         pair.addWidget(out_card, 1)
         pair.addWidget(sub_card, 1)
         lay.addLayout(pair)
         self.stream_cards = (g, out_card, sub_card)
-        self.live = DashLiveCard()
-        lay.addWidget(self.live)
 
         adv = Collapsible("Avançado: rede, cabeçalhos e limpeza")
         self.adv_box = adv
@@ -2170,7 +2172,7 @@ class DashPage(Page):
         self._adv_summary()
         self.update_buttons()
         self.remember("dash", {"subs": self.subs, "sub_fmt": self.sub_fmt, "sub_srt": self.sub_srt})                       # a escolha de gravar ou não a legenda é lembrada
-        self.info_runner = Runner(self.win.runner.env_extra, self)        # a verificação não usa o painel de tarefas
+        self.info_runner = Runner(self.win.runner.env_extra, self, name="dash")        # a verificação não usa o painel de tarefas
         self.info_runner.resultReady.connect(lambda job, res: self._info_result(res))
         self.info_runner.errorReported.connect(lambda job, msg: self._info_error(msg))
         self.info_runner.jobFinished.connect(lambda *_: self.verify_btn.setEnabled(not self._busy))
@@ -2450,9 +2452,7 @@ class ToolsPage(Page):
         self.cache.changed.connect(lambda t: QSettings().setValue("paths/cache", t))
         f.addRow("Arquivos temporários", self.tmpdir)
         f.addRow("Cache do áudio MPEG-H", self.cache)
-        # BUILD-REMOVE-START-3
         f.addRow("Programas embutidos", muted_label(str(bundled_tools_dir())))
-        # BUILD-REMOVE-END-3
         lay.addWidget(g)
         self._load_overrides()
         for r in self.rows.values():       # o que está escrito na tela vale já, sem depender de "Salvar"
@@ -2614,7 +2614,7 @@ class AdbPage(Page):
     STEPS = ("ADB disponível", "Aparelho conectado e autorizado", "API do player acessível", "Endereço do streaming", "Porta da mídia redirecionada")
 
     def build(self, lay):
-        self.runner = Runner(self.win.runner.env_extra, self)          # processo próprio: não usa o painel de tarefas
+        self.runner = Runner(self.win.runner.env_extra, self, name="adb")          # processo próprio: não usa o painel de tarefas
         self.running = False
         self.state: dict = {}
         self.history: list = []
@@ -2979,10 +2979,10 @@ class MainWindow(QMainWindow):
         self.settings = QSettings()
         env = {"DTV_TOOLS_DIR": str(bundled_tools_dir()), "DTV_TOOLS_CONFIG": str(config_path())}
         self.runner = Runner(env, self)
-        self.bg_runner = Runner(env, self)
-        self.up_runner = Runner(env, self)
-        self.pv_runner = Runner(env, self)          # quadros da prévia do corte
-        self.pl_runner = Runner(env, self)          # ffplay (bloqueia até a janela do player fechar)
+        self.bg_runner = Runner(env, self, name="bg")
+        self.up_runner = Runner(env, self, name="upd")
+        self.pv_runner = Runner(env, self, name="prev")          # quadros da prévia do corte
+        self.pl_runner = Runner(env, self, name="play")          # ffplay (bloqueia até a janela do player fechar)
         self._q_jobs = []
         self.notifier = Notifier(self)
         self.notifier.clicked.connect(self._bring_to_front)
@@ -3229,14 +3229,44 @@ class MainWindow(QMainWindow):
         self.update_auto_act.setChecked(self.settings.value("update/auto", True, bool))
         self.update_auto_act.toggled.connect(lambda on: self.settings.setValue("update/auto", on))
         updates.addAction(self.update_auto_act)
+        lg = h.addMenu("&Registro de logs")
+        a = QAction("Salvar relatório de diagnóstico…", self)
+        a.triggered.connect(self.save_diagnostics)
+        lg.addAction(a)
+        a = QAction("Abrir a pasta de registros", self)
+        a.triggered.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(logs.logs_dir()))))
+        lg.addAction(a)
+        h.addSeparator()
+        c = QAction("Verificar ferramentas", self)
+        c.triggered.connect(lambda: (self.nav_to("tools"), self.pages["tools"].check()))
+        h.addAction(c)
         h.addSeparator()
         a = QAction("Sobre o " + APP_NAME, self)
         a.setMenuRole(QAction.MenuRole.AboutRole)
         a.triggered.connect(self.about)
         h.addAction(a)
-        c = QAction("Verificar ferramentas", self)
-        c.triggered.connect(lambda: (self.nav_to("tools"), self.pages["tools"].check()))
-        h.addAction(c)
+
+    def save_diagnostics(self):
+        """Zip com o registro desta sessão e das anteriores + ambiente, com os caminhos do usuário ocultados, para anexar a um relato de erro."""
+        start = str(Path(self.settings.value("dirs/diag", str(Path.home()), str)) / f"dtv_diagnostico_{datetime.now():%Y%m%d_%H%M%S}.zip")
+        dest, _ = QFileDialog.getSaveFileName(self, "Salvar relatório de diagnóstico", start, "Zip (*.zip)")
+        if not dest:
+            return
+        self.settings.setValue("dirs/diag", str(Path(dest).parent))
+        extra = {"Ferramentas (dtv_tools.json)": self._tools_summary()}
+        try:
+            logs.diagnostic_zip(Path(dest), APP_NAME, APP_VERSION, extra)
+        except OSError as e:
+            QMessageBox.warning(self, "Relatório de diagnóstico", f"Não consegui salvar: {e}")
+            return
+        QMessageBox.information(self, "Relatório de diagnóstico", f"Relatório salvo em:\n{dest}\n\nOs caminhos da sua pasta de usuário foram ocultados. Anexe o arquivo ao relatar o problema.")
+
+    def _tools_summary(self) -> str:
+        try:
+            tp = self.pages["tools"]
+            return "\n".join(f"{k}: {tp.rows[k]['edit'].text() or '(automático)'} · {tp.rows[k]['status'].text()}" for k in tp.rows)
+        except Exception:
+            return "indisponível"
 
     def set_theme(self, key: str, save: bool = True):
         hints = QGuiApplication.styleHints()
@@ -3413,6 +3443,8 @@ class MainWindow(QMainWindow):
 
     def _error(self, job, msg):
         self._last_err = msg
+        if not self.runner._stopped and logs.current_path():
+            self.panel.append_log(f"Registro desta sessão: {logs.current_path()} (Ajuda ▸ Registros ▸ Salvar relatório de diagnóstico)")
         self.panel.append_log(("" if self.runner._stopped else "ERRO: ") + msg)
         if job.page is not None and not self.runner._stopped:
             job.page.handle_error(job, msg)
@@ -3562,6 +3594,8 @@ def make_app(argv) -> QApplication:
 
 def main() -> int:
     app = make_app(sys.argv)
+    logs.start(APP_NAME, APP_VERSION)
+    app.aboutToQuit.connect(logs.stop)
     win = MainWindow()
     win.show()
     if "--selftest" in sys.argv:
