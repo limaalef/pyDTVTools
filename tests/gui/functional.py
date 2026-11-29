@@ -656,6 +656,8 @@ if _sh.which("ffmpeg"):
 _lg = G.logs.current_path().read_text(encoding="utf-8")
 check("registro: a sessão gravou cabeçalho, comandos e o fim das tarefas", "SESSAO" in _lg and "comando:" in _lg and "fim: código" in _lg)
 check("registro: o menu Ajuda tem o relatório de diagnóstico", any(a_.text().startswith("Salvar relatório") for a_ in w.findChildren(G.QAction)))
+check("erro: disco cheio do ffmpeg vira mensagem amigável", R.friendly_error("[out#0] Error writing trailer: No space left on device").startswith("Sem espaço em disco")
+      and R.friendly_error("arquivo não encontrado") == "arquivo não encontrado")
 check("nenhuma janela extra apareceu durante todo o teste: %s" % sorted(set(_flash)), not _flash)
 R.program_and_prefix = REAL
 print("RESULTADO:", sum(ok), "/", len(ok))

@@ -9679,6 +9679,28 @@ def api_url_ok(u):
     return bool(u or os.environ.get("DTV_UPDATE_URL"))
 
 
+DISK_FULL_MARKERS = ("no space left on device", "not enough space on the disk", "disk full", "sem espaço em disco",
+                     "errno 28", "errno 112", "winerror 112")
+
+
+def disk_full_error(err):
+    """True when the exception (or the ffmpeg/MP4Box stderr text carried by it) means the drive ran out of space."""
+    if isinstance(err, OSError) and getattr(err, "errno", None) in (28, 112):
+        return True
+    return any(m in str(err).lower() for m in DISK_FULL_MARKERS)
+
+
+def disk_full_message():
+    free = ""
+    try:
+        free = f" (sobram {human(shutil.disk_usage(tempfile.gettempdir()).free, 1)} na pasta temporária)"
+    except Exception:
+        pass
+    return ("Sem espaço em disco: a unidade ficou cheia durante o processamento" + free + ". "
+            "Libere espaço na pasta de saída e na pasta temporária e tente de novo. "
+            "Arquivos parciais podem ter ficado para trás.")
+
+
 def main(argv=None):
     global PJ, JSONL, VERBOSE, CMD
     _fix_stdio()
@@ -9723,17 +9745,24 @@ def main(argv=None):
     # BUILD-REMOVE-END-ADB
     try:
         return handlers[args.cmd](args) or 0
-    except Fail as e:
-        ev(type="error", kind="fail", message=str(e), step=CUR_STEP)
-        if CUR_STEP:
-            step(CUR_STEP, "error", str(e))
-        say(f"ERRO: {e}", "err")
-        return 2
     except KeyboardInterrupt:
         ev(type="error", kind="interrupted", message="Interrompido pelo usuário.", step=CUR_STEP)
         say("Interrompido.", "err")
         return 130
     except Exception as e:
+        if disk_full_error(e):
+            msg = disk_full_message()
+            ev(type="error", kind="disk_full", message=msg, detail=str(e)[-400:], step=CUR_STEP)
+            if CUR_STEP:
+                step(CUR_STEP, "error", "sem espaço em disco")
+            say(f"ERRO: {msg}", "err")
+            return 2
+        if isinstance(e, Fail):
+            ev(type="error", kind="fail", message=str(e), step=CUR_STEP)
+            if CUR_STEP:
+                step(CUR_STEP, "error", str(e))
+            say(f"ERRO: {e}", "err")
+            return 2
         ev(type="error", kind="unexpected", message=str(e), step=CUR_STEP)
         say(f"ERRO inesperado: {e}", "err")
         if VERBOSE:

@@ -105,3 +105,27 @@ def test_rendered_audio_is_cut_at_the_end_of_the_video():
     c = d.build_transcode_cmd("ffmpeg", "/t/in.mp4", Path("/t/out.mkv"), a, dict(d.DEFAULT_HDR10), None, False, 0, items, 0.5, False,
                               target=Path("/t/o"), v_dur=20.0)
     assert c[c.index("-t") + 1] == "19.500" and c.index("-t") < c.index("-i", c.index("-itsoffset"))
+
+
+def test_disk_full_detection_and_message():
+    import errno
+    import dtv_tools as T
+    assert T.disk_full_error(OSError(errno.ENOSPC, "No space left on device"))
+    assert T.disk_full_error(T.Fail("ffmpeg falhou: Error writing trailer: No space left on device"))
+    assert T.disk_full_error(Exception("There is not enough space on the disk"))
+    assert not T.disk_full_error(T.Fail("arquivo não encontrado"))
+    assert "Sem espaço em disco" in T.disk_full_message()
+
+
+def test_disk_full_reported_as_friendly_error(monkeypatch, capsys):
+    import json
+    import dtv_tools as T
+
+    def boom(args):
+        raise T.Fail("ffmpeg terminou com erro: [out#0] Error writing trailer: No space left on device")
+    monkeypatch.setattr(T, "cmd_doctor", boom)
+    rc = T.main(["doctor", "--json"])
+    out = capsys.readouterr().out
+    evs = [json.loads(x) for x in out.splitlines() if x.startswith("{")]
+    errs = [e for e in evs if e.get("type") == "error"]
+    assert rc == 2 and errs and errs[-1]["kind"] == "disk_full" and errs[-1]["message"].startswith("Sem espaço em disco")

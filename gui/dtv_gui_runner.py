@@ -69,6 +69,20 @@ def program_and_prefix():
     return exe, [str(Path(__file__).resolve().parent.parent / "dtv_tools.py")]
 
 
+DISK_FULL_MARKERS = ("no space left on device", "not enough space on the disk", "disk full", "sem espaço em disco",
+                     "errno 28", "errno 112", "winerror 112")
+DISK_FULL_TEXT = ("Sem espaço em disco: a unidade ficou cheia durante o processamento. "
+                  "Libere espaço na pasta de saída e na pasta temporária e tente de novo. Arquivos parciais podem ter ficado para trás.")
+
+
+def friendly_error(msg: str) -> str:
+    """Troca mensagens técnicas conhecidas (disco cheio vindo do ffmpeg/MP4Box) por um texto claro; as demais passam sem mudança."""
+    low = (msg or "").lower()
+    if any(m in low for m in DISK_FULL_MARKERS):
+        return msg if low.startswith("sem espaço em disco") else DISK_FULL_TEXT
+    return msg
+
+
 class Runner(QObject):
     queueStarted = Signal(int)
     jobStarted = Signal(int, int, object)          # índice, total, Job
@@ -267,7 +281,7 @@ class Runner(QObject):
         elif t == "result":
             self.resultReady.emit(job, ev)
         elif t == "error":
-            self.errorReported.emit(job, str(ev.get("message", "")))
+            self.errorReported.emit(job, friendly_error(str(ev.get("message", ""))))
 
     def _on_error(self, err):
         if err == QProcess.ProcessError.FailedToStart and not self._done_emitted:
@@ -296,7 +310,11 @@ class Runner(QObject):
             else:
                 why = "O processo terminou antes de entregar o resultado."
             detail = " | ".join(self._errtail[-3:])
-            self.errorReported.emit(job, f"{why} Código de saída {int(code)}." + (f" Saída de erro: {detail}" if detail else ""))
+            full = friendly_error(detail)
+            if full != detail:
+                self.errorReported.emit(job, full)
+            else:
+                self.errorReported.emit(job, f"{why} Código de saída {int(code)}." + (f" Saída de erro: {detail}" if detail else ""))
         self._finish(int(code))
 
     def _finish(self, code: int):
