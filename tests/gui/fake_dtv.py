@@ -139,16 +139,17 @@ def main():
                 ev(type="tracks", dynamic=os.environ.get("FAKE_STATIC") != "1", limit=0, drm=False, captured=[
                     {"kind": "vvc_base", "id": "v1", "width": "3840", "height": "2160", "bandwidth": 14_200_000, "codecs": "vvc1.1.L153.CL1.O0", "lang": "", "role": "main"},
                     {"kind": "lcevc_enh", "id": "e1", "width": "3840", "height": "2160", "bandwidth": 3_400_000, "codecs": "lvc1", "lang": "", "role": ""},
-                    {"kind": "audio", "id": "a1", "bandwidth": 640_000, "codecs": "mhm1.0x0C", "lang": "por", "channels": "17", "role": "main", "width": "", "height": ""}],
-                   extra=[{"kind": "subtitle", "id": "s1", "codecs": "stpp", "mime": "application/mp4", "lang": "por", "bandwidth": 0, "width": "", "height": "", "role": "subtitle", "label": "Português"},
-                          {"kind": "subtitle", "id": "s2", "codecs": "stpp", "mime": "application/mp4", "lang": "eng", "bandwidth": 0, "width": "", "height": "", "role": "", "label": ""},
+                    {"kind": "audio", "id": "a1", "bandwidth": 640_000, "codecs": "mhm1.0x0C", "lang": "por", "channels": "17", "role": "main", "width": "", "height": ""},
+                    {"kind": "subtitle", "id": "s1", "codecs": "stpp", "mime": "application/mp4", "lang": "por", "bandwidth": 0, "width": "", "height": "", "role": "subtitle", "label": "Português", "recorded": True}],
+                   extra=[{"kind": "subtitle", "id": "s2", "codecs": "stpp", "mime": "application/mp4", "lang": "eng", "bandwidth": 0, "width": "", "height": "", "role": "", "label": ""},
                           {"kind": "alt_vvc_base", "id": "v0", "codecs": "vvc1", "mime": "video/mp4", "lang": "", "bandwidth": 6_000_000, "width": "1920", "height": "1080", "role": ""}])
             n[0] += 1
             i = n[0]
             ev(type="live", phase="capture", elapsed=i * 0.2, recorded=i * 0.4, limit=0, frames=i * 24, paired=i * 24, errors=i // 40,
                tracks=[{"kind": "vvc_base", "state": "Downloading", "done": i, "seen": i + 1, "bytes": i * 900_000, "speed": 1_700_000 + random.randint(-300_000, 300_000), "dur": i * 0.4},
                        {"kind": "lcevc_enh", "state": "Waiting", "done": i, "seen": i, "bytes": i * 210_000, "speed": 420_000 + random.randint(-80_000, 80_000), "dur": i * 0.4},
-                       {"kind": "audio", "state": "Downloading", "done": i, "seen": i + 1, "bytes": i * 40_000, "speed": 80_000, "dur": i * 0.4}])
+                       {"kind": "audio", "state": "Downloading", "done": i, "seen": i + 1, "bytes": i * 40_000, "speed": 80_000, "dur": i * 0.4},
+                       {"kind": "subtitle", "state": "Waiting", "done": i // 2, "seen": i // 2 + 1, "bytes": i * 2_000, "speed": 0, "dur": i * 0.2}])
         global FEED
         FEED = feed
         run_steps(T.DASH_STEPS, T.DASH_WEIGHTS, hold_at=hold, delay=0.01)

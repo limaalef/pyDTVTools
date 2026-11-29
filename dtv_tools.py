@@ -6254,7 +6254,8 @@ def cmd_dash_capture(a):
     if a.proxy:
         session.proxies = {"http": a.proxy, "https": a.proxy}
 
-    trk = {"vvc_base": TrackStats("Vid", "cyan"), "lcevc_enh": TrackStats("Enh", "green"), "audio": TrackStats("Aud", "bright_blue")}
+    trk = {"vvc_base": TrackStats("Vid", "cyan"), "lcevc_enh": TrackStats("Enh", "green"), "audio": TrackStats("Aud", "bright_blue"),
+           "subtitle": TrackStats("Leg", "magenta")}
     processed = {k: set() for k in DASH_KINDS}
     ttl_files = {}
     init_info = {k: None for k in DASH_KINDS}
@@ -6330,7 +6331,7 @@ def cmd_dash_capture(a):
                     "speed": round(t.speed()), "dur": round(t.done_dur, 2)} for k, t in trk.items() if t.active])
 
     def heartbeat(force=False):
-        act = [t for t in trk.values() if t.active]
+        act = [t for k_, t in trk.items() if t.active and k_ != "subtitle"]
         if not act:
             return
         done_dur = max(t.done_dur for t in act)
@@ -6376,16 +6377,19 @@ def cmd_dash_capture(a):
                     cap_t0[0] = time.time()
                     sub_meta = tracks["subtitle"]["meta"] if want_subs else None
                     extra_ev = list(minfo["extra"])
+                    sub_ev = []
                     if want_subs:
                         if sub_meta and tracks["subtitle"]["segs"]:
-                            extra_ev.append({"kind": "subtitle", "id": sub_meta["rep_id"], "codecs": sub_meta["codecs"], "lang": sub_meta["lang"] or "",
-                                             "mime": "", "bandwidth": sub_meta["bandwidth"], "width": "", "height": "", "role": sub_meta["role"] or "",
-                                             "label": sub_meta["label"], "recorded": True})
+                            sub_ev.append({"kind": "subtitle", "id": sub_meta["rep_id"], "codecs": sub_meta["codecs"], "lang": sub_meta["lang"] or "",
+                                           "mime": "", "bandwidth": sub_meta["bandwidth"], "width": "", "height": "", "role": sub_meta["role"] or "",
+                                           "label": sub_meta["label"], "recorded": True})
+                            trk["subtitle"].parts = [x for x in (sub_meta["lang"], sub_meta["codecs"]) if x]
+                            trk["subtitle"].active = True
                             clog("INFO", f"Subtitles: recording '{sub_meta['lang'] or '?'}' ({sub_meta['codecs'] or '?'})")
                         else:
                             note("Legenda pedida, mas o manifesto não traz uma faixa de legenda que possa ser gravada.")
                     ev(type="tracks", dynamic=bool(is_dynamic), limit=a.live_record_limit or 0, drm=False,
-                       captured=[dict(m, kind=k, id=m["rep_id"]) for k in DASH_KINDS if (m := tracks[k]["meta"])],
+                       captured=[dict(m, kind=k, id=m["rep_id"]) for k in DASH_KINDS if (m := tracks[k]["meta"])] + sub_ev,
                        extra=extra_ev)
                     step("manifest", "done", f"{', '.join(found) or 'sem trilhas'}")
                     step("capture", "running")
@@ -6521,14 +6525,17 @@ def cmd_dash_capture(a):
                             sub_ts = sst["ts"] or sub["meta"]["timescale"]
                             jobs_ = []
                             for seg_key, seg_url, seg_path, dur in sub["segs"]:
-                                if seg_key in sst["files"] or seg_key in sst["lost"]:
-                                    continue
                                 if st["live_start"] is not None and seg_key / sub_ts < st["live_start"] - dur * 0.25:
                                     continue
+                                trk["subtitle"].register(seg_key, dur)
+                                if seg_key in sst["files"] or seg_key in sst["lost"]:
+                                    continue
                                 jobs_.append((seg_key, seg_path, dur, executor.submit(download_to_disk, session, seg_url, seg_path)))
+                            trk["subtitle"].state = "Downloading" if jobs_ else "Waiting"
                             for seg_key, seg_path, dur, fut in jobs_:
                                 nb, err = fut.result()
                                 if nb:
+                                    trk["subtitle"].mark_done(seg_key, nb)
                                     sst["files"][seg_key] = seg_path
                                     sst["dur"][seg_key] = dur
                                     journal.update(subtitle={"init": str(sst["init"]), "ts": sst["ts"], "meta": sst["meta"],
@@ -6538,12 +6545,13 @@ def cmd_dash_capture(a):
                                     if now_ - sst["first_fail"].setdefault(seg_key, now_) > SEG_RETRY_SECONDS:
                                         sst["lost"].add(seg_key)
                                         clog("WARN", f"Segmento de legenda perdido: {os.path.basename(seg_path)} ({err})")
+                            trk["subtitle"].state = "Waiting"
                     except Exception as e_:
                         warn_throttled(f"Subtitles: {type(e_).__name__}: {e_}")
                 st["cleaned"] += cleanup_old_segments(ttl_files, a.cleanup_after)
                 consecutive = 0
                 heartbeat()
-                act = [t for t in trk.values() if t.active]
+                act = [t for k_, t in trk.items() if t.active and k_ != "subtitle"]
                 if a.live_record_limit and act and max(t.done_dur for t in act) >= a.live_record_limit:
                     clog("INFO", "Limite de gravação atingido (--live-record-limit).")
                     break
@@ -6576,7 +6584,7 @@ def cmd_dash_capture(a):
     if st["stop_reason"] == "errors":
         note("A captura parou por falhas repetidas; o que foi capturado até aqui será empacotado.")
     # ---- summary
-    for k in DASH_KINDS:
+    for k in trk:
         t = trk[k]
         if t.active:
             missing = len(t.seen) - len(t.done)
