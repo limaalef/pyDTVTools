@@ -129,3 +129,20 @@ def test_disk_full_reported_as_friendly_error(monkeypatch, capsys):
     evs = [json.loads(x) for x in out.splitlines() if x.startswith("{")]
     errs = [e for e in evs if e.get("type") == "error"]
     assert rc == 2 and errs and errs[-1]["kind"] == "disk_full" and errs[-1]["message"].startswith("Sem espaço em disco")
+
+
+def test_lcevc_input_check_sizes(monkeypatch):
+    import types
+    import dtv_tools as T
+    log = ("hasEnhancement 1\nout PTS 0, 3840x2160\nhasEnhancement 1\nout PTS 1, 3840x2160\nhasEnhancement 0\n")
+    monkeypatch.setattr(T, "ffmpeg_has_lcevc", lambda ff: True)
+    monkeypatch.setattr(T, "sp_run", lambda *a, **k: types.SimpleNamespace(stderr=log))
+    r = T.check_lcevc_input("ff", "x.mp4", 3)
+    assert r == (3, 2, ["3840x2160"])
+    ns = types.SimpleNamespace(size="", no_size_fix=False)
+    assert T.pick_size(ns, r) == "3840x2160"
+    assert T.pick_size(types.SimpleNamespace(size="", no_size_fix=True), r) is None
+    assert T.pick_size(types.SimpleNamespace(size="1920x1080", no_size_fix=False), r) == "1920x1080"
+    assert T.pick_size(ns, None) is None
+    monkeypatch.setattr(T, "ffmpeg_has_lcevc", lambda ff: False)
+    assert T.check_lcevc_input("ff", "x.mp4") is None

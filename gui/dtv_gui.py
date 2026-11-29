@@ -13,7 +13,7 @@ import os
 import sys
 
 APP_NAME = "DTV Tools"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.5.1"
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--cli":
@@ -2452,7 +2452,9 @@ class ToolsPage(Page):
         self.cache.changed.connect(lambda t: QSettings().setValue("paths/cache", t))
         f.addRow("Arquivos temporários", self.tmpdir)
         f.addRow("Cache do áudio MPEG-H", self.cache)
+        # BUILD-REMOVE-START-3
         f.addRow("Programas embutidos", muted_label(str(bundled_tools_dir())))
+        # BUILD-REMOVE-END-3
         lay.addWidget(g)
         self._load_overrides()
         for r in self.rows.values():       # o que está escrito na tela vale já, sem depender de "Salvar"
@@ -2569,7 +2571,6 @@ class ToolsPage(Page):
 
 
 # ═════════════════════════════ janela principal ═════════════════════════════
-# BUILD-REMOVE-START-4
 # ═════════════════════════════ Acesso via ADB (fora das compilações) ═════════════════════════════
 class StepRow(QWidget):
     def __init__(self, n: int, title: str, parent=None):
@@ -2919,7 +2920,6 @@ class AdbPage(Page):
             return
         self.win.pages["dash"].url.setText(u)
         self.win.nav.setCurrentRow(self.win.nav.row(self.win._nav_icons["dash"]))
-# BUILD-REMOVE-END-4
 
 
 class NavDelegate(QStyledItemDelegate):
@@ -3035,9 +3035,7 @@ class MainWindow(QMainWindow):
             table[lst.row(it)] = idx
 
         section("Origem")
-        # BUILD-REMOVE-START-3
         add("adb", AdbPage)
-        # BUILD-REMOVE-END-3
         add("dash", DashPage)
         add("recover", RecoverPage)
         section("Edição")

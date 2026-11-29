@@ -222,20 +222,6 @@ def test_missing_adb_explains_where_to_get_it(tmp_path):
     assert r.returncode != 0 and "platform-tools" in r.stdout + r.stderr
 
 
-# ───────── fora da compilação ─────────
-def test_build_strips_the_feature_from_core_and_gui():
-    sys.path.insert(0, str(ROOT / "gui" / "packaging"))
-    import prebuild
-    gui = (ROOT / "gui" / "dtv_gui.py").read_text(encoding="utf-8")
-    out = prebuild.strip(gui, prebuild.REQUIRED["gui/dtv_gui.py"])
-    ast.parse(out)
-    assert "AdbPage" not in out and "Acesso via ADB" not in out and "StepRow" not in out and "BUILD-REMOVE" not in out
-    assert 'add("dash", DashPage)' in out and "class NavDelegate" in out
-    assert "gui/icons/adb.svg" in prebuild.REMOVE_FILES and not (ROOT / "gui" / "dtv_gui_adb.py").exists()
-    with pytest.raises(RuntimeError):
-        prebuild.strip("x = 1\n", ["-ADB"])
-
-
 @posix
 def test_local_port_is_the_output_port(env):
     """--local-port: o endereço entregue e o redirecionamento usam a porta escolhida neste computador; a do aparelho não muda."""

@@ -41,7 +41,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.5.0"
+__version__ = "1.5.1"
 PROTOCOL_VERSION = 2
 # What a controlling program (the GUI) may rely on; listed by `describe`, `doctor` and the `hello` event.
 FEATURES = ("json", "control", "begin", "stage-progress", "describe", "log-events", "isolation", "update-check", "dash-live", "preview", "frame-preview", "fetch-tool", "recover")
@@ -6831,12 +6831,51 @@ def hdr10_summary(h):
     return f"{h['lmax']:g}/{h['lmin']:g} nits, MaxCLL/MaxFALL {h['maxcll']}/{h['maxfall']} ({'do stream' if h['src'] == 'stream' else 'padrão'})"
 
 
-def pick_size(a):
-    """--size wins; otherwise nothing is forced (the lcevc filter decides the output size)."""
+def check_lcevc_input(ff, src, frames=48, start=None):
+    """Pre-processing check of the INPUT: runs the lcevc filter over a few frames to learn whether the file carries enhancement data
+    and which size the filter outputs (that size is used later). Returns (frames analysed, with enhancement, [sizes]) or None."""
+    if not ff:
+        return None
+    if not ffmpeg_has_lcevc(ff):
+        note("O ffmpeg em uso não tem o filtro 'lcevc' (é preciso uma build DTV+/LCEVC): a checagem da entrada foi ignorada.")
+        return None
+    cmd = [ff, "-hide_banner", "-loglevel", "debug", "-export_side_data", "enhancements",
+           *(["-noaccurate_seek", "-ss", f"{start:.6f}"] if start is not None else []),
+           "-i", str(src), "-map", "0:v:0", "-vf", "lcevc", "-frames:v", str(frames), "-f", "null", "-"]
+    log("$ " + subprocess.list2cmdline(cmd))
+    try:
+        err = sp_run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **NOWIN).stderr
+    except Exception as e:
+        note(f"Falha ao executar a checagem da entrada: {e}")
+        return None
+    total = len(re.findall(r"hasEnhancement \d", err))
+    hits = len(re.findall(r"hasEnhancement 1", err))
+    sizes = sorted(set(re.findall(r"out PTS -?\d+, (\d+x\d+)", err)))
+    where = "a partir do ponto escolhido" if start is not None else "no início do arquivo"
+    say(f"Checagem da entrada (só os primeiros {frames} quadros, {where}): {total} quadros analisados, {hits} com enhancement LCEVC"
+        f"; tamanho de saída do filtro: {', '.join(sizes) or 'n/d'}", "ok" if hits else "")
+    if total == 0:
+        note("O filtro lcevc do ffmpeg não processou nenhum quadro da entrada. Final do log: " + err[-300:].strip().replace("\n", " | "))
+    elif hits == 0:
+        note("Nenhum quadro da entrada tem dados de enhancement LCEVC: a saída teria só a camada base (use --no-lcevc para um arquivo sem LCEVC).")
+    elif hits < total:
+        note(f"{total - hits} dos {total} quadros analisados na entrada vieram sem enhancement LCEVC (se forem os primeiros, é a partida do filtro).")
+    return total, hits, sizes
+
+
+def pick_size(a, measured=None):
+    """--size wins; otherwise ONLY a single unambiguous size found by the input check; never a built-in constant."""
     if a.size:
         if not WXH_RE.match(a.size):
             raise Fail(f"--size deve ser LARGURAxALTURA, recebi {a.size!r}")
         return a.size
+    if a.no_size_fix or measured is None:
+        return None
+    sizes = measured[2]
+    if len(sizes) == 1:
+        return sizes[0]
+    note(("A checagem encontrou vários tamanhos de saída (" + ", ".join(sizes) + ")") if sizes else "A checagem não encontrou o tamanho de saída"
+         + ": o tamanho não será forçado. Use --size LARGURAxALTURA se o encoder abrir no tamanho errado.")
     return None
 
 
@@ -7090,7 +7129,8 @@ def cmd_transcode(a):
              "Confira a saída com ffprobe -show_frames.")
     hdr = probe_hdr10(ff, src)
     say(f"HDR10: {hdr10_summary(hdr)}")
-    size = pick_size(a) or (v["size"] if not use_lcevc else None)
+    measured = check_lcevc_input(ff, src, a.verify_frames) if use_lcevc else None
+    size = pick_size(a, measured) or (v["size"] if not use_lcevc else None)
     say(f"Tamanho de saída: {size or 'não forçado (o filtro decide)'}")
     step("probe", "done", f"HDR10 {hdr['src'] == 'stream' and 'do stream' or 'padrão'} · saída {size or 'automática'}")
     progress("probe", 1.0, force=True)
@@ -7458,7 +7498,8 @@ def cmd_frame(a):
         note(f"O tempo pedido ({fmt_clock(loc['treq'])}) está fora do vídeo ({fmt_clock(loc['first'])} a {fmt_clock(loc['last'])}): "
              f"usando o quadro mais próximo.")
     say(f"Quadro #{loc['rank'] + 1} (ordem de exibição) em {fmt_clock(loc['pts'])} · decodificando a partir do IDR em {fmt_clock(loc['idr_pts'])} (+{loc['skip']} quadros)")
-    size = pick_size(a) or (info["video"]["size"] if not use_lcevc else None)     # None: the size comes out of the lcevc filter
+    measured = check_lcevc_input(ff, src, min(8, loc["skip"] + 2), start=None if a.slow_seek else loc["idr_pts"] + loc["fd"] / 2) if use_lcevc else None
+    size = pick_size(a, measured) or (info["video"]["size"] if not use_lcevc else None)     # None: the size comes out of the lcevc filter
     step("probe", "done", f"tamanho {size or 'definido pelo filtro lcevc'}")
     step("decode", "running")
     rgb = decode_frame_rgb48(ff, src, loc, a, size, use_lcevc)
@@ -9270,12 +9311,14 @@ def build_parser():
     def video_input_flags(sp):
         sp.add_argument("input", help="single-track MP4 made by ts-tv3 / mp4-cut (VVC + LCEVC SEI + MPEG-H)")
         sp.add_argument("--no-lcevc", action="store_true", help="source without LCEVC (plain HDR10 file): skip the lcevc filter")
-        sp.add_argument("--size", default="", metavar="WxH", help="force the output size (default: the lcevc filter decides)")
+        sp.add_argument("--size", default="", metavar="WxH", help="force the output size (default: the size the input check finds, else the lcevc filter decides)")
+        sp.add_argument("--no-size-fix", action="store_true", help="never force a size, even if the input check found one")
         sp.add_argument("--outdir", default="")
         sp.add_argument("--overwrite", action="store_true")
 
     s_tc = sub.add_parser("transcode", help="single-track MP4 -> HEVC or AV1 10-bit HDR10 with every MPEG-H preset as an audio track")
     video_input_flags(s_tc)
+    s_tc.add_argument("--verify-frames", type=int, default=48, help="frames decoded by the input LCEVC check (default: 48)")
     s_tc.add_argument("-o", "--output", default="", help="output file (default: <name>_hevc_hdr10.mp4 / <name>_av1_hdr10.mp4, or .mkv)")
     s_tc.add_argument("--subtitle-format", choices=("tx3g", "stpp", "both"), default="tx3g",
                       help="TTML (stpp) subtitles of the source: convert to tx3g (default; players and TVs read it), keep as stpp, or both")
