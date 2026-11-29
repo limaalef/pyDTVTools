@@ -186,7 +186,7 @@ python dtv_tools.py mpegh-audio captura.mp4 --option preset:0 --option preset:1 
 
 ### `mp4-cut`
  
-Corta um MP4 **sem recodificar** em quadros IDR (VVC, LCEVC e MPEG-H ficam como estão). Nesta função, apenas o MP4Box é utilizado no processamento, o FFmpeg só realiza verificação final para confirmar que a camada LCEVC ainda está presente.
+Corta um MP4 **sem recodificar** em quadros IDR (VVC, LCEVC e MPEG-H ficam como estão). Nesta função, apenas o MP4Box é utilizado no processamento.
 
 > [!IMPORTANT]
 > Necessário MP4Box para utilizar este comando; FFmpeg opcional.
@@ -307,8 +307,7 @@ python dtv_tools.py transcode ENTRADA.mp4 [-o SAIDA.mp4] [--audio render|copy|no
 | `--no-lcevc` | A origem não tem LCEVC (arquivo HDR10 comum): não usa o filtro |
 | `--subtitle-format {tx3g,stpp,both}`, `--subtitle-sidecar` | Legenda TTML (stpp) da origem: converte para tx3g (padrão), mantém como stpp ou grava os dois; o sidecar grava também o `.srt` |
 | `--no-subtitles` | Não leva as legendas da origem para a saída. Por padrão elas são copiadas para saídas MP4 (o ffmpeg não grava TTML/stpp em MP4, então a cópia é feita depois, com o MP4Box); em MKV não são copiadas |
-| `--size WxH`, `--no-size-fix` | Tamanho da saída. Por padrão só se usa um tamanho medido pela verificação LCEVC |
-| `--verify-frames` | Quadros decodificados na verificação LCEVC (padrão 48) |
+| `--size WxH` | Força o tamanho da saída. Por padrão nada é forçado: o filtro lcevc decide |
 | `--limit SEG` | Codifica só os primeiros SEG segundos (teste rápido) |
 | `--dry-run` | Mostra o comando do ffmpeg e para |
  
@@ -350,7 +349,7 @@ python dtv_tools.py frame ENTRADA.mp4 --frame 2500
 | `--slow-seek` | Decodifica desde o início do arquivo em vez do IDR mais próximo |
 | `-o`, `--output`, `--outdir` | Nome base (`_hdr.png`, `_sdr.png`... são acrescentados) e pasta |
  
-`--no-lcevc`, `--size` e `--no-size-fix` funcionam como em `transcode`.
+`--no-lcevc` e `--size` funcionam como em `transcode`.
  
 ### `sdr`
  
@@ -387,7 +386,7 @@ python dtv_tools.py doctor [--mp4box CAMINHO] [--ffmpeg CAMINHO] [--mpegh-ui CAM
 ```
   OK MP4Box: /usr/bin/MP4Box  [PATH]  MP4Box - GPAC version 2.2.1
   OK ffmpeg: /usr/local/bin/ffmpeg  [PATH]  ffmpeg version 6.1.1
-  !   ffmpeg has no 'lcevc' filter: the LCEVC enhancement check will be skipped.
+  !   ffmpeg has no 'lcevc' filter: LCEVC decoding (transcode/frame) will not work.
   ! mpeghUiManager: NOT FOUND (Searched: --mpegh-ui option, dtv_tools.json, PATH, /path/to/dtv/tools)
   ! mpeghDecoder: NOT FOUND (...)
   OK Python module 'requests' (dash-capture): ok
@@ -404,7 +403,7 @@ python dtv_tools.py doctor [--mp4box CAMINHO] [--ffmpeg CAMINHO] [--mpegh-ui CAM
 | Programa | Necessário para |
 |---|---|
 | MP4Box (GPAC 2.x) | `ts-tv3`, `mp4-cut`, `dash-capture`, `mpegh-scan`, `mpegh-audio` |
-| ffmpeg | `mpegh-audio`, `transcode`, `frame` (`transcode` precisa do codificador escolhido: libx265, hevc_nvenc, libsvtav1 ou av1_nvenc; `frame --hdr avif` de libaom-av1); verificação opcional do LCEVC nos demais. O filtro `lcevc` estará disponível apenas em builds personalizadas compiladas com LCEVC |
+| ffmpeg | `mpegh-audio`, `transcode`, `frame` (`transcode` precisa do codificador escolhido: libx265, hevc_nvenc, libsvtav1 ou av1_nvenc; `frame --hdr avif` de libaom-av1); o filtro `lcevc` estará disponível apenas em builds personalizadas compiladas com LCEVC |
 | mpeghUiManager, mpeghDecoder | `mpegh-scan`, `mpegh-audio`, `transcode --audio render` |
 | ffplay (opcional) | `play` (reprodução do trecho na prévia do Corte MP4). Use o da mesma build do ffmpeg, com VVC e LCEVC; é procurado também ao lado do ffmpeg |
  

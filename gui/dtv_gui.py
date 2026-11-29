@@ -864,11 +864,13 @@ class CutPage(Page):
     def build(self, lay):
         g, f = self.group("Arquivo")
         self.input = FileEdit("open", VIDEO_FILTER, "MP4 gerado pelo ts-tv3", key="cut_in")
-        f.addRow("Entrada", self.input)
         self.read_btn = QPushButton("Ler pontos de corte")
         self.read_btn.clicked.connect(self.read_points)
         self.action_buttons.append(self.read_btn)
-        f.addRow("", left(self.read_btn))
+        self.input.add_button(self.read_btn)
+        f.addRow("Entrada", self.input)
+        self.info = muted_label("")
+        g.body.addWidget(self.info)
         lay.addWidget(g)
         self.input.changed.connect(self._input_changed)
 
@@ -876,33 +878,42 @@ class CutPage(Page):
         wl = QVBoxLayout(self.work)
         wl.setContentsMargins(0, 0, 0, 0)
         wl.setSpacing(10)
-        self.info = muted_label("")
         gt = CardBox("Linha do tempo")
+        #gt.set_note("Arraste sobre a linha do tempo para preencher início e fim. As barras azuis são os pontos de corte válidos.")
         tl = gt.body
         self.timeline = CutTimeline()
         tl.addWidget(self.timeline)
-        tl.addWidget(self.info)
-        tl.addWidget(muted_label("Arraste sobre a linha do tempo para preencher início e fim. As barras azuis são os pontos de corte válidos."))
         wl.addWidget(gt)
-        gc, fc = self.group("Cortes")
+        gc = CardBox("Cortes")
+        fc = gc.body
         row = QHBoxLayout()
+        row.setSpacing(12)
         self.start = QLineEdit()
-        self.start.setPlaceholderText("Início  00:01:15.500")
+        self.start.setPlaceholderText("00:01:15.500")
         self.end = QLineEdit()
-        self.end.setPlaceholderText("Fim  00:02:30")
+        self.end.setPlaceholderText("00:02:30")
         self.add_btn = QPushButton("Adicionar corte")
         self.add_btn.clicked.connect(self.add_cut)
-        for w in (self.start, self.end, self.add_btn):
-            row.addWidget(w)
-        fc.addRow(row)
+
+        def lab(text):
+            lb = QLabel(text)
+            set_px(lb, 13)
+            tone(lb, 0.77)
+            return lb
+        for w in (lab("Início"), self.start, lab("Fim"), self.end, self.add_btn):
+            row.addWidget(w, 1 if isinstance(w, QLineEdit) else 0)
+        fc.addLayout(row)
         self.snap = QComboBox()
         self.end_snap = QComboBox()
         for cb, items in ((self.snap, (("IDR mais próximo", "nearest"), ("IDR anterior", "prev"), ("IDR seguinte", "next"))),
                           (self.end_snap, (("IDR mais próximo", "nearest"), ("IDR anterior", "prev"), ("IDR seguinte", "next"), ("Fim do arquivo", "eof")))):
             for t, v in items:
                 cb.addItem(t, v)
-        fc.addRow("Ajustar o início para", self.snap)
-        fc.addRow("Ajustar o fim para", self.end_snap)
+        row2 = QHBoxLayout()
+        row2.setSpacing(12)
+        for w in (lab("Ajustar o início para"), self.snap, lab("Ajustar o fim para"), self.end_snap):
+            row2.addWidget(w, 1 if isinstance(w, QComboBox) else 0)
+        fc.addLayout(row2)
         self.snap.currentIndexChanged.connect(self._resnap)
         self.end_snap.currentIndexChanged.connect(self._resnap)
         self.table = QTableWidget(0, 6)
@@ -913,7 +924,7 @@ class CutPage(Page):
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         fit_view(self.table, 60)
-        fc.addRow(self.table)
+        fc.addWidget(self.table)
         rr = QHBoxLayout()
         self.rm_btn = QPushButton("Remover selecionados")
         self.clear_btn = QPushButton("Limpar")
@@ -922,7 +933,7 @@ class CutPage(Page):
         rr.addWidget(self.rm_btn)
         rr.addWidget(self.clear_btn)
         rr.addStretch(1)
-        fc.addRow(rr)
+        fc.addLayout(rr)
         wl.addWidget(gc)
         gp = CardBox("Prévia")
         cols = QHBoxLayout()
@@ -953,7 +964,10 @@ class CutPage(Page):
         self.pv_status.setWordWrap(True)
         gp.body.addWidget(self.pv_status)
         wl.addWidget(gp)
-        go, fo = self.group("Saída")
+        go = Collapsible("Saída")
+        go.set_summary("<nome>_cut_<início>_<fim>.mp4 ao lado do original")
+        fo = QFormLayout()
+        go.content.addLayout(fo)
         self.output = FileEdit("save", VIDEO_FILTER, "<nome>_cut_<início>_<fim>.mp4 ao lado do original", key="cut_out")
         self.noav = QCheckBox("Só medir a sincronia A/V, sem corrigir")
         self.overwrite = QCheckBox("Substituir arquivos existentes")
@@ -1305,13 +1319,11 @@ class TranscodePage(Page):
         fv.addRow("", self.tc_sub_srt)
         self.nosubs.toggled.connect(lambda on: (self.tc_sub_fmt.setEnabled(not on), self.tc_sub_srt.setEnabled(not on)))
         self.remember("transcode", {"nosubs": self.nosubs, "tc_sub_fmt": self.tc_sub_fmt, "tc_sub_srt": self.tc_sub_srt})
-        adv = Collapsible("Avançado: codificador e verificação", flat=True)
+        adv = Collapsible("Avançado: codificador", flat=True)
         f3 = QFormLayout()
         self.x265 = QLineEdit()
-        self.verify = self.spin(1, 5000, 48)
         self.f3 = f3
         f3.addRow("Parâmetros extras do codificador", self.x265)
-        f3.addRow("Quadros na verificação LCEVC", self.verify)
         adv.content.addLayout(f3)
         fv.addRow(adv)
         lay.addWidget(gv)
@@ -1424,7 +1436,7 @@ class TranscodePage(Page):
         """Os ajustes da tela, no formato das predefinições (dtv_gui_presets.KEYS)."""
         return {"encoder": self.encoder.currentData(), "crf": float(self.crf.value()), "max_bitrate": float(self.maxrate.value()), "preset": self.preset.currentData() or "",
                 "container": self.container.currentData(), "size": self.size.text().strip(), "limit": int(self.limit.value()),
-                "no_lcevc": self.nolcevc.isChecked(), "params": self.x265.text().strip(), "verify": int(self.verify.value()),
+                "no_lcevc": self.nolcevc.isChecked(), "params": self.x265.text().strip(),
                 "audio_mode": self.audio_mode.currentData(), "keep_orig": self.keep_orig.isChecked(), "audio_format": self.afmt.currentData(),
                 "audio_delay": self.adelay.text().strip() or "auto", "native_layout": int(self.layout_cb.currentData()),
                 "compat_51": self.compat.isChecked(), "normalize": self.norm.value(), "true_peak": float(self.norm.peak.value())}
@@ -1462,8 +1474,6 @@ class TranscodePage(Page):
                 self.nolcevc.setChecked(s["no_lcevc"])
             if "params" in s:
                 self.x265.setText(s["params"])
-            if "verify" in s:
-                self.verify.setValue(s["verify"])
             if "keep_orig" in s:
                 self.keep_orig.setChecked(s["keep_orig"])
             if "audio_delay" in s:
@@ -1479,7 +1489,7 @@ class TranscodePage(Page):
     def _preset_wire(self):
         self._applying = False
         for sig in (self.encoder.currentIndexChanged, self.crf.valueChanged, self.maxrate.valueChanged, self.preset.currentIndexChanged, self.container.currentIndexChanged,
-                    self.size.textChanged, self.limit.valueChanged, self.nolcevc.toggled, self.x265.textChanged, self.verify.valueChanged,
+                    self.size.textChanged, self.limit.valueChanged, self.nolcevc.toggled, self.x265.textChanged,
                     self.audio_mode.currentIndexChanged, self.keep_orig.toggled, self.afmt.currentIndexChanged, self.adelay.textChanged,
                     self.layout_cb.currentIndexChanged, self.compat.toggled, self.norm.changed):
             sig.connect(self._preset_dirty)
@@ -1609,8 +1619,7 @@ class TranscodePage(Page):
             raise UserError("Marque ao menos um item de áudio, ou escolha outro modo de áudio.")
         jobs = []
         for fpath in files:
-            a = ["transcode", fpath, "--crf", str(self.crf.value()), "--container", self.container.currentData(), "--audio", mode,
-                 "--verify-frames", str(self.verify.value())]
+            a = ["transcode", fpath, "--crf", str(self.crf.value()), "--container", self.container.currentData(), "--audio", mode]
             a += ["--encoder", self.encoder.currentData()]
             if self.preset.currentData():
                 a += ["--preset", self.preset.currentData()]
@@ -1656,14 +1665,14 @@ class TranscodePage(Page):
 # ═════════════════════════════ Quadro / imagem ═════════════════════════════
 class RecoverPage(Page):
     title = "Recuperar gravação"
-    subtitle = "Finaliza o MP4 de uma captura que foi interrompida, a partir da pasta temporária. O formato da pasta é reconhecido sozinho."
+    subtitle = "Termina o MP4 de uma captura que foi interrompida, a partir da pasta temporária (capture_AAAAMMDD_HHMMSS_tmp). O formato da pasta é reconhecido sozinho."
     label_w = 150
 
     def build(self, lay):
         self._scan_ok = False
         self._scanned = ""
         g, f = self.group("Pasta da gravação")
-        self.folder = FileEdit("dir", placeholder="Captura DASH - DTV Tools", key="rc_in")
+        self.folder = FileEdit("dir", placeholder="Pasta capture_AAAAMMDD_HHMMSS_tmp", key="rc_in")
         self.scan_btn = QPushButton("Analisar a pasta")
         self.folder.add_button(self.scan_btn)
         f.addRow("Pasta temporária", self.folder)
@@ -2244,6 +2253,9 @@ class DashPage(Page):
         self.adv_box.setEnabled(not busy)
         self.update_buttons()
 
+    def set_running(self, on: bool, label: str = ""):
+        pass                                  # a captura tem o próprio botão de parar no cartão ao vivo: nada de Parar/Forçar na barra
+
     def handle_tracks(self, job, d):
         self.live.set_tracks(d)
 
@@ -2367,7 +2379,7 @@ class ToolsPage(Page):
     subtitle = "Definição dos programas externos usados pelo dtv_tools. Programas já instalados podem ser encontrados automaticamente se já estão definidos em PATH."
 
     NEEDED = {"mp4box": "ts-tv3, mp4-cut, dash-capture, áudio MPEG-H, recodificação",
-              "ffmpeg": "áudio MPEG-H, recodificação, quadro/imagem; verificação do LCEVC exige o filtro lcevc",
+              "ffmpeg": "áudio MPEG-H, recodificação, quadro/imagem; LCEVC exige o filtro lcevc",
               "mpegh_ui": "análise e renderização do áudio MPEG-H", "mpegh_decoder": "renderização do áudio MPEG-H",
               "ffplay": "reproduzir o trecho na prévia do Corte MP4 (build com VVC e LCEVC); sem ele só os quadros são mostrados"}
 
@@ -2512,7 +2524,7 @@ class ToolsPage(Page):
                 r["icon"].set_state(StatusIcon.DONE)
                 extra = ""
                 if t["key"] == "ffmpeg" and not t.get("caps", {}).get("lcevc_filter"):
-                    extra = "\nSem o filtro 'lcevc': a verificação do enhancement será ignorada e a decodificação LCEVC não funciona."
+                    extra = "\nSem o filtro 'lcevc': a decodificação LCEVC não funciona."
                 if t["key"] == "mp4box" and t.get("caps", {}).get("vvc") is False:
                     extra = "\nMP4Box anterior ao GPAC 2.0: provavelmente sem suporte a VVC."
                 r["status"].setText(f"{t['path']}  [{t['source']}]\n{t['version']}{extra}")
@@ -2594,13 +2606,13 @@ class AdbPage(Page):
         self.out_port = self.spin(0, 65535, 0, special="Igual")
         self.out_port.setFixedWidth(120)
         for label, spin, hint in (("Porta de conexão", self.api_port, "API do player, no aparelho"),
-                                  ("Porta de saída", self.out_port, "neste computador (0 = a do aparelho)")):
+                                  ("Porta de saída", self.out_port, "neste computador (Igual = a do aparelho)")):
             row = QHBoxLayout()
             row.setSpacing(12)
             row.addWidget(spin)
             hl = QLabel(hint)
             set_px(hl, 12)
-            tone(hl, 0.30)
+            tone(hl, 0.63)
             row.addWidget(hl, 1)
             f.addRow(label, row)
         self.poll = QCheckBox("Acompanhar o endereço (troca de canal ou falha de sinal)")

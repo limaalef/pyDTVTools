@@ -57,13 +57,41 @@ def test_positive_offset_goes_before_every_rendered_input(n):
             assert c[i + 1] == "0.260" and c[i + 2] == "-i" and c[i + 3].endswith(".ac3")
 
 
-def test_negative_offset_trims_the_rendered_input():
+def test_negative_offset_adds_neither_ss_nor_itsoffset():
     c = _cmd(-0.1)
-    assert "-itsoffset" not in c and c.count("-ss") == 2
-    i = c.index("-ss")
-    assert c[i + 1] == "0.100" and c[i + 2] == "-i"
+    assert "-itsoffset" not in c and "-ss" not in c    # the stretch is trimmed from the decoded PCM, not here
 
 
 def test_zero_offset_adds_nothing():
     c = _cmd(0.0)
     assert "-itsoffset" not in c and "-ss" not in c
+
+
+def test_probe_command_copies_one_second_and_never_encodes():
+    import argparse
+    a = argparse.Namespace(encoder="x265", audio="render", limit=0, container="mkv", max_bitrate=0, crf=None, preset=None,
+                           encoder_params="", x265_params="", nvenc_params="", normalize="off")
+    items = [{"path": "/t/a0.ac3", "title": "P0"}]
+    c = d.build_transcode_cmd("ffmpeg", "/t/in.mp4", Path("/t/out.mkv"), a, dict(d.DEFAULT_HDR10), None, False, 1, items, 0.2, True,
+                              target=Path("/t/x.probe"), probe=True)
+    assert c[c.index("-c:v") + 1] == "copy" and "libx265" not in c and "-t" in c and c.count("-itsoffset") == 1
+
+
+@need_ffmpeg
+def test_hidden_preroll_is_replaced_by_a_plain_delay(media, tmp_path):
+    """Audio that starts 1.3 s before the video (hidden by the edit list) freezes the picture in players: it must become a delay."""
+    import shutil
+    mp4box = shutil.which("MP4Box")
+    if not mp4box:
+        pytest.skip("MP4Box ausente")
+    ac = tmp_path / "a.ac3"
+    shutil.copy(media / "a.ac3", ac)
+    out = tmp_path / "pre.mp4"
+    subprocess.run([mp4box, "-add", str(media / "v.mp4") + "#video:id=1", "-add", f"{ac}:delay=-1328#audio:id=2", "-new", str(out)],
+                   check=True, capture_output=True)
+    assert d.mp4_audio_offset(str(out)) == pytest.approx(-1.328, abs=0.01)
+    plan = d.fix_audio_preroll(str(out))
+    if plan is None:                                    # AC-3 has no sync list: every sample is a RAP, so the fix finds one at 0
+        pytest.fail("pré-roll não corrigido")
+    assert d.mp4_audio_offset(str(out)) >= -0.02
+    assert d.fix_audio_preroll(str(out)) is None        # idempotent

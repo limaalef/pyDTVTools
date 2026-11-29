@@ -159,7 +159,7 @@ def main():
                                               "audio": True, "subtitles": False, "state": "capturing", "out": "/home/usuario/Vídeos/capture_x.mp4",
                                               "has_timing": "legacy" not in a[1]}], notes=[], rows=[]); return 0
     if cmd == "recover":
-        run_steps([("scan", "Analisar a pasta"), ("package", "Empacotar o MP4 (MP4Box)"), ("verify", "Verificar o LCEVC")], {"scan": 5, "package": 85, "verify": 10}, hold_at=hold, delay=0.01)
+        run_steps([("scan", "Analisar a pasta"), ("package", "Empacotar o MP4 (MP4Box)")], {"scan": 5, "package": 95}, hold_at=hold, delay=0.01)
         ev(type="result", out="x", outputs=outputs("capture_x.mp4"), notes=[], rows=[["Quadros", "4521"]]); return 0
     if cmd == "frame":
         run_steps(T.FRAME_STEPS, T.FRAME_WEIGHTS, hold_at=hold, delay=0.01)

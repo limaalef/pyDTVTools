@@ -569,7 +569,7 @@ def cmd_doctor(a):
     step("check", "running")
     needed_by = {
         "mp4box": "ts-tv3, mp4-cut, dash-capture, mpegh-scan, mpegh-audio, transcode (audio rendering)",
-        "ffmpeg": "mpegh-audio, transcode, frame (required); LCEVC verification and decoding (needs a build with the 'lcevc' filter)",
+        "ffmpeg": "mpegh-audio, transcode, frame (required); LCEVC decoding (needs a build with the 'lcevc' filter)",
         "mpegh_ui": "mpegh-scan, mpegh-audio, transcode (audio rendering)",
         "mpegh_decoder": "mpegh-audio, transcode (audio rendering)",
         "ffplay": "play (video preview in Cut MP4; optional)",
@@ -597,7 +597,7 @@ def cmd_doctor(a):
             if key == "ffmpeg":
                 say("  Video encoders: " + ", ".join(f"{ENCODERS[k]['ffmpeg']} {'ok' if v else 'no'}" for k, v in entry["caps"]["encoders"].items()))
             if key == "ffmpeg" and not entry["caps"]["lcevc_filter"]:
-                say("  ffmpeg has no 'lcevc' filter: the LCEVC enhancement check will be skipped.", "warn")
+                say("  ffmpeg has no 'lcevc' filter: LCEVC decoding (transcode/frame) will not work.", "warn")
             if key == "ffplay":
                 entry["caps"]["lcevc_filter"] = "lcevc" in ffmpeg_filters(path)
             if key == "mp4box" and entry["caps"].get("vvc") is False:
@@ -1280,41 +1280,6 @@ def write_lcevc_nhml(es, raw_bin_path: str, nhml_path: str, width=3840, height=2
             fnhml.write("  " + _xml_el("NHNTSample", sample_attrs, self_close=True) + "\n")
             offset += sample_len
         fnhml.write("</NHNTStream>\n")
-
-
-def verify_enhancement(ff: str, mp4_path: str, frames: int = 600, start=None):
-    if not ff:
-        say("ffmpeg da build DTV+ não configurado: verificação do enhancement ignorada.")
-        return None
-    if not ffmpeg_has_lcevc(ff):
-        note("The ffmpeg in use has no 'lcevc' filter (a DTV+/LCEVC-enabled build is needed): enhancement check skipped.")
-        return None
-    cmd = [ff, "-hide_banner", "-loglevel", "debug", "-export_side_data", "enhancements",
-           *(["-noaccurate_seek", "-ss", f"{start:.6f}"] if start is not None else []),
-           "-i", mp4_path, "-map", "0:v:0", "-vf", "lcevc",
-           "-frames:v", str(frames), "-f", "null", "-"]
-    log("$ " + subprocess.list2cmdline(cmd))
-    try:
-        err = sp_run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **NOWIN).stderr
-    except Exception as e:
-        note(f"Falha ao executar a verificação do enhancement: {e}")
-        return None
-    total = len(re.findall(r"hasEnhancement \d", err))
-    hits = len(re.findall(r"hasEnhancement 1", err))
-    sizes = sorted(set(re.findall(r"out PTS -?\d+, (\d+x\d+)", err)))
-    where = "a partir do ponto escolhido" if start is not None else "no início do arquivo"
-    miss = total - hits
-    say(f"Verificação do LCEVC por amostragem (só os primeiros {frames} quadros pedidos, {where}; o arquivo inteiro não é decodificado): "
-        f"{total} quadros analisados, {hits} com enhancement" + (f", {miss} sem" if total and miss else "") +
-        f"; tamanho de saída: {', '.join(sizes) or 'n/d'}", "ok" if hits else "")
-    if total and 0 < hits < total:
-        note(f"{miss} dos {total} quadros da amostra vieram sem enhancement LCEVC. Se forem os primeiros, é a partida do filtro; "
-             "se estiverem espalhados, faltou a camada nesses quadros.")
-    if total == 0:
-        note("O filtro lcevc do ffmpeg não processou nenhum quadro. Final do log: " + err[-300:].strip().replace("\n", " | "))
-    elif hits == 0:
-        note("No frame carried LCEVC enhancement data (is there an LCEVC layer in the file?).")
-    return total, hits, sizes
 
 
 # ──────────────────────────── MP4Box ────────────────────────────
@@ -2104,6 +2069,62 @@ def trim_lead_in(path):
     return plan
 
 
+PREROLL_MAX_S = 0.10      # audio that begins before the first video frame by more than this freezes the picture in many players
+
+
+def plan_preroll_fix(tables, max_pre=PREROLL_MAX_S):
+    """
+    A hidden MPEG-H pre-roll (audio samples before the first video frame, kept out of play by the audio edit list) makes many players
+    sit on the first frame until their clock reaches 0: the picture is frozen for as long as the pre-roll. The fix keeps the audio
+    from its first random access point that is not before the first frame (the audio then starts a little later, as a plain delay).
+    Returns None when there is nothing to fix (or nothing to fix it with), else a plan for mp4_trim_head.
+    """
+    vt = next((t for t in tables if t.get("handler") == "vide" and t.get("dts")), None)
+    at = next((t for t in tables if t.get("handler") == "soun" and t.get("dts")), None)
+    if vt is None or at is None:
+        return None
+    v0 = min(mp4_present(vt, k) for k in range(min(len(vt["dts"]), 64)))
+    if abs(v0) > 0.02 or mp4_present(at, 0) >= v0 - max_pre:
+        return None
+    raps = at["sync"] if at.get("sync") else list(range(len(at["dts"])))
+    k = next((k for k in raps if mp4_present(at, k) >= v0 - 1e-6), None)
+    if k is None:
+        return None
+    return {"t0": v0, "start": {at["id"]: k}, "dropped": {at["id"]: k}, "pre": v0 - mp4_present(at, 0), "a_first": mp4_present(at, k)}
+
+
+def fix_audio_preroll(path, max_pre=PREROLL_MAX_S):
+    """Applies plan_preroll_fix to a regular MP4 (checked before the file is replaced). Returns the plan or None."""
+    before = mp4_tables(path)
+    plan = plan_preroll_fix(before, max_pre)
+    if plan is None:
+        return None
+    n_before = {t["id"]: len(t["dts"]) for t in before}
+    tmp = path + ".preroll"
+    try:
+        mp4_trim_head(path, plan, dest=tmp)
+        tables = mp4_tables(tmp)
+        at = next(t for t in tables if t["handler"] == "soun")
+        aid = at["id"]
+        bad = []
+        if any(len(t["dts"]) != n_before[t["id"]] - plan["start"].get(t["id"], 0) for t in tables if t["id"] in n_before):
+            bad.append("número de amostras")
+        if mp4_present(at, 0) < -0.02 or (at.get("sync") and at["sync"][0] != 0):
+            bad.append("o áudio ainda começa antes do vídeo")
+        vt = next(t for t in tables if t["handler"] == "vide")
+        if abs(min(mp4_present(vt, k) for k in range(min(len(vt["dts"]), 64)))) > 0.02:
+            bad.append("o vídeo não começa em 0")
+        if bad or aid not in n_before:
+            raise Fail("o arquivo corrigido não passou na conferência (" + "; ".join(bad) + ")")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    plan["text"] = (f"áudio começa {plan['a_first'] * 1000:.0f} ms depois do vídeo (o pré-roll de {plan['pre'] * 1000:.0f} ms "
+                    "deixaria o vídeo parado no início em muitos players)")
+    return plan
+
+
 def unwrap_index(es) -> int:
     """MPEG-TS PTS/DTS are 33-bit (they wrap every ~26.5 h): make them monotonic. Returns the number of wraps found."""
     if not es.index:
@@ -2171,8 +2192,8 @@ def av_delay_ms(first_audio_sec, origin_sec):
 # ──────────────────────────── ts-tv3 ────────────────────────────
 TS_STEPS = [("scan", "Ler a tabela de programas (PAT/PMT)"), ("demux", "Extrair as trilhas do TS"), ("classify", "Identificar VVC / LCEVC / MPEG-H"),
             ("pair", "Parear VVC e LCEVC"), ("build", "Montar os arquivos intermediários"), ("single", "Gerar o MP4 single-track (MP4Box)"),
-            ("verify", "Verificar o enhancement LCEVC (ffmpeg)"), ("dual", "Gerar o MP4 dual-track (MP4Box)"), ("report", "Resumo")]
-TS_WEIGHTS = {"scan": 2, "demux": 40, "classify": 1, "pair": 1, "build": 20, "single": 15, "verify": 6, "dual": 15, "report": 0}
+            ("dual", "Gerar o MP4 dual-track (MP4Box)"), ("report", "Resumo")]
+TS_WEIGHTS = {"scan": 2, "demux": 40, "classify": 1, "pair": 1, "build": 20, "single": 15, "dual": 15, "report": 0}
 
 
 def pid_arg(v):
@@ -2257,7 +2278,6 @@ def cmd_ts_tv3(a):
 
     wanted = {}
     made = []
-    verify = None
     succeeded = False
     try:
         demux_ckpt = tmp / "demux_state.json"
@@ -2468,13 +2488,8 @@ def cmd_ts_tv3(a):
                              "path": str(out_paths["single"]), "size": out_paths["single"].stat().st_size})
                 step("single", "done", out_paths["single"].name + f" · {human(made[-1]['size'])}")
                 progress("single", 1, force=True)
-            step("verify", "running")
-            verify = verify_enhancement(ffmpeg_bin, str(out_paths["single"]))
-            step("verify", "done" if verify else "skipped", f"{verify[1]}/{verify[0]} quadros com enhancement" if verify else "ignorada")
-            progress("verify", 1, force=True)
         else:
             step("single", "skipped", "não solicitado")
-            step("verify", "skipped", "só com o single-track")
 
         if "dual" in out_paths:
             step("dual", "running")
@@ -2524,8 +2539,6 @@ def cmd_ts_tv3(a):
         rows = [["Programa", str(prog)], ["Quadros VVC", str(len(vvc.index))], ["Frame rate", f"{fps} fps"],
                 ["LCEVC pareado", f"{matched_pts}/{len(vvc.index)}" + (" (por índice)" if use_index_fallback else "")],
                 ["Áudio MPEG-H", f"{len(mpegh.index)} quadros" if mpegh else "não encontrado"]]
-        if verify:
-            rows.append(["Enhancement LCEVC", f"{verify[1]}/{verify[0]} quadros"])
         ev(type="result", out=made[0]["path"], outputs=made, notes=NOTES, rows=rows,
            tracks=[{"pid": e.pid, "kind": kinds.get(e.pid, ""), "frames": len(e.index), "cc_errors": e.cc_errors} for e in frames_by_pid])
         step("report", "done")
@@ -4331,12 +4344,12 @@ def mpegh_render(a, src, tools, outdir, tmp, raw_opts=None, fmt_override=None, p
 
         trim_s = 0.0
         try:
-            tables = mp4_tables(str(src))
-            at = next((t for t in tables if t.get("handler") == "soun" or t.get("id") == 2), None)
-            if at:
-                _, mt_val, _ = mp4_edit_info(at)
-                if mt_val is not None and mt_val > 0:
-                    trim_s = mt_val / at["ts"]
+            # mp4_audio_offset retorna a diferença real (A_PTS - V_PTS) baseada na timeline do arquivo
+            off = mp4_audio_offset(str(src))
+            if off is not None and off < 0:
+                # O áudio começa antes do vídeo (temos pre-roll)
+                # O WAV gerado conterá essa sobra. Vamos passar trim_s absoluto para o encode_audio (FFMPEG).
+                trim_s = abs(off)
         except Exception:
             pass
 
@@ -4475,8 +4488,8 @@ def cmd_mpegh_audio(a):
 
 # ──────────────────────────── mp4-cut ────────────────────────────
 CUT_STEPS = [("read", "Read the keyframe table"), ("cut", "Cut without re-encoding (MP4Box)"),
-             ("sync", "Check / fix the A/V sync"), ("verify", "Check the LCEVC enhancement")]
-CUT_WEIGHTS = {"read": 8, "cut": 72, "sync": 10, "verify": 10}
+             ("sync", "Check / fix the A/V sync")]
+CUT_WEIGHTS = {"read": 8, "cut": 80, "sync": 12}
 
 
 def fmt_clock(sec):
@@ -4941,16 +4954,16 @@ def cmd_mp4_cut(a):
         idx = next(k for k, o in enumerate(outs) if str(o) == m["path"])
         lines, _ = av_check(str(src), m["path"], cuts[idx][0], cuts[idx][2], fix=not a.no_av_fix, src_tables=src_tables)
         sync_lines += [f"#{idx + 1}: {x}" for x in lines]
+        if not a.no_av_fix:
+            try:
+                pre = fix_audio_preroll(m["path"])
+                if pre:
+                    sync_lines.append(f"#{idx + 1}: {pre['text']}")
+            except Exception as e_:
+                note(f"#{idx + 1}: não consegui corrigir o pré-roll do áudio ({type(e_).__name__}: {e_}).")
         m["size"] = os.path.getsize(m["path"])
         progress("sync", (i + 1) / len(made), force=True)
     step("sync", "done")
-
-    step("verify", "running")
-    verify = None
-    for i, m in enumerate(made):
-        verify = verify_enhancement(ffmpeg_bin, m["path"], 120)
-        progress("verify", (i + 1) / len(made), force=True)
-    step("verify", "done" if verify else "skipped", f"{verify[1]}/{verify[0]} frames with enhancement" if verify else "skipped")
 
     rows = [["Cuts", f"{len(made)}/{len(cuts)}"], ["Total size", human(sum(m["size"] for m in made))]]
     ev(type="result", out=made[0]["path"], outputs=made, notes=NOTES, rows=rows, sync=sync_lines)
@@ -4960,8 +4973,8 @@ def cmd_mp4_cut(a):
 
 # ──────────────────────────── dash-capture ────────────────────────────
 DASH_STEPS = [("manifest", "Read the manifest"), ("capture", "Capture the segments"),
-              ("package", "Package the MP4 (MP4Box)"), ("verify", "Check the LCEVC enhancement")]
-DASH_WEIGHTS = {"manifest": 2, "capture": 83, "package": 10, "verify": 5}
+              ("package", "Package the MP4 (MP4Box)")]
+DASH_WEIGHTS = {"manifest": 2, "capture": 88, "package": 10}
 DASH_KINDS = ("vvc_base", "lcevc_enh", "audio")
 DASH_LOG_LEVELS = {"OFF": 0, "ERROR": 1, "WARN": 2, "INFO": 3, "DEBUG": 4}
 SEG_RETRY_SECONDS = 10
@@ -6144,6 +6157,14 @@ def dash_package(*, mp4box, work_dir, temp_vvc, temp_aud, timing_d, timing_p, fr
         if lead:
             clog("INFO", f"Start trimmed so that video, audio and subtitles begin together: {lead['text']}")
             sync_msg = None
+    try:
+        pre = fix_audio_preroll(str(tmp_out))
+    except Exception as e_:
+        pre = None
+        note(f"Não consegui corrigir o pré-roll do áudio ({type(e_).__name__}: {e_}); o vídeo pode ficar parado no início em alguns players.")
+    if pre:
+        clog("INFO", f"Pre-roll removed: {pre['text']}")
+        sync_msg = None
     final_mp4.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(tmp_out), str(final_mp4))
     size = final_mp4.stat().st_size
@@ -6464,41 +6485,50 @@ def cmd_dash_capture(a):
                 f_tim.flush()                       # the timing goes to disk BEFORE the video: after a crash it is never behind the frames
                 f_vvc.flush()
                 if st["first_vvc_sec"] is not None and aud_wait:
-                    for a_sec, apay in aud_wait:
-                        if a_sec < st["first_vvc_sec"] - 0.010:
-                            continue
+                    # Encontra o último pacote com SyncWord ANTES ou no exato início do vídeo
+                    if not st.get("audio_started"):
+                        valid_start = None
+                        for i, (a_sec, pay) in enumerate(aud_wait):
+                            # Margem de 50ms para garantir que pegamos o pacote encostado no vídeo
+                            if a_sec <= st["first_vvc_sec"] + 0.050 and pay.startswith(b"\xC0\x01\xA5"):
+                                valid_start = i
+                        
+                        if valid_start is not None:
+                            aud_wait = aud_wait[valid_start:] # Preserva o pre-roll a partir do Sync
+                            st["audio_started"] = True
+                        else:
+                            aud_wait.clear() # Aguarda a chegada de um SyncWord válido
                             
-                        if st["first_aud_sec"] is None:
-                            st["first_aud_sec"] = a_sec
-                            st_audio["expected_sec"] = a_sec
-                            clog("INFO", f"Audio synced to the first 4K frame (offset: {round((a_sec - st['first_vvc_sec']) * 1000):+d} ms)")
-                            st["has_audio"] = True
-                            journal.update(first_aud_sec=a_sec, has_audio=True)
-                        
-                        # ESTRATÉGIA: Padding Dinâmico para cobrir perdas de rede
-                        if st_audio["expected_sec"] is not None:
-                            gap = a_sec - st_audio["expected_sec"]
-                            # Se o buraco for maior que 1.5 quadros, preenchemos repetindo o último quadro
-                            if gap > AUDIO_FRAME_SEC * 1.5 and st_audio["last_payload"]:
-                                missing = int(round(gap / AUDIO_FRAME_SEC))
-                                # Limite de segurança (aprox 5 seg) para evitar loops infinitos em gaps bizarros
-                                if 0 < missing < 250:
-                                    clog("DEBUG", f"Padding: Injetando {missing} quadro(s) de áudio para mascarar gap temporal de {gap*1000:.1f}ms")
-                                    pad_frame = st_audio["last_payload"]
-                                    if not pad_frame.startswith(b"\xC0\x01\xA5"):
-                                        pad_frame = b"\xC0\x01\xA5" + pad_frame
-                                    for _ in range(missing):
-                                        f_aud.write(pad_frame)
-                        
-                        if not apay.startswith(b"\xC0\x01\xA5"):
-                            f_aud.write(b"\xC0\x01\xA5")
-                        f_aud.write(apay)
-                        
-                        st_audio["last_payload"] = apay
-                        st_audio["expected_sec"] = a_sec + AUDIO_FRAME_SEC
-                        
-                    aud_wait.clear()
-                    f_aud.flush()
+                    if st.get("audio_started") and aud_wait:
+                        for a_sec, apay in aud_wait:
+                            if st["first_aud_sec"] is None:
+                                st["first_aud_sec"] = a_sec
+                                st_audio["expected_sec"] = a_sec
+                                clog("INFO", f"Audio sync point found at {a_sec:.3f}s (offset: {round((a_sec - st['first_vvc_sec']) * 1000)} ms)")
+                                st["has_audio"] = True
+                                journal.update(first_aud_sec=a_sec, has_audio=True)
+                            
+                            # Padding Dinâmico para cobrir perdas de rede (manter como original)
+                            if st_audio["expected_sec"] is not None:
+                                gap = a_sec - st_audio["expected_sec"]
+                                if gap > AUDIO_FRAME_SEC * 1.5 and st_audio["last_payload"]:
+                                    missing = int(round(gap / AUDIO_FRAME_SEC))
+                                    if 0 < missing < 250:
+                                        pad_frame = st_audio["last_payload"]
+                                        if not pad_frame.startswith(b"\xC0\x01\xA5"):
+                                            pad_frame = b"\xC0\x01\xA5" + pad_frame
+                                        for _ in range(missing):
+                                            f_aud.write(pad_frame)
+                            
+                            if not apay.startswith(b"\xC0\x01\xA5"):
+                                f_aud.write(b"\xC0\x01\xA5")
+                            f_aud.write(apay)
+                            
+                            st_audio["last_payload"] = apay
+                            st_audio["expected_sec"] = a_sec + AUDIO_FRAME_SEC
+                            
+                        aud_wait.clear()
+                        f_aud.flush()
                 if want_subs and tracks["subtitle"]["meta"]:
                     try:
                         sub = tracks["subtitle"]
@@ -6598,11 +6628,6 @@ def cmd_dash_capture(a):
     final_mp4, size, fps, delay_ms, lead = pk["final_mp4"], pk["size"], pk["fps"], pk["delay_ms"], pk["lead"]
     lg, sub_cues, sub_srt, sub_mp4, sub_info = pk["lg"], pk["sub_cues"], pk["sub_srt"], pk["sub_mp4"], pk["sub_info"]
 
-    step("verify", "running")
-    post_set("Verifying the LCEVC enhancement (ffmpeg)")
-    verify = verify_enhancement(ffmpeg_bin, str(final_mp4), 300)
-    step("verify", "done" if verify else "skipped", f"{verify[1]}/{verify[0]} frames with enhancement" if verify else "skipped")
-
     rows = [["Frames", str(merger.written)], ["Frame rate", f"{fps} fps"], ["LCEVC", f"{merger.paired}/{merger.written}"],
             ["Audio", "yes" if st["has_audio"] else "no"], ["Audio delay", f"{delay_ms} ms"]]
     if lead:
@@ -6610,8 +6635,6 @@ def cmd_dash_capture(a):
     if want_subs:
         kinds = ([f"tx3g, {len(sub_cues)} legendas"] if sub_srt is not None else []) + ([f"stpp, {sub_info['kept']} segmentos"] if sub_mp4 is not None else [])
         rows.append(["Subtitles", f"{sst['meta'].get('lang') or '?'} ({'; '.join(kinds)})" if kinds else "none"])
-    if verify:
-        rows.append(["Enhancement", f"{verify[1]}/{verify[0]} frames"])
     ev(type="result", out=str(final_mp4), outputs=[{"kind": "capture", "title": "capture (VVC + SEI LCEVC" + (" + MPEG-H)" if st["has_audio"] else ")"),
                                                     "path": str(final_mp4), "size": size}],
        notes=NOTES, rows=rows)
@@ -6822,19 +6845,12 @@ def hdr10_summary(h):
     return f"{h['lmax']:g}/{h['lmin']:g} nits, MaxCLL/MaxFALL {h['maxcll']}/{h['maxfall']} ({'do stream' if h['src'] == 'stream' else 'padrão'})"
 
 
-def pick_size(a, measured):
-    """--size wins; otherwise ONLY a single unambiguous size found by the verification; never a built-in constant."""
+def pick_size(a):
+    """--size wins; otherwise nothing is forced (the lcevc filter decides the output size)."""
     if a.size:
         if not WXH_RE.match(a.size):
             raise Fail(f"--size deve ser LARGURAxALTURA, recebi {a.size!r}")
         return a.size
-    if a.no_size_fix or measured is None:
-        return None
-    sizes = measured[2]
-    if len(sizes) == 1:
-        return sizes[0]
-    note(("A verificação encontrou vários tamanhos de saída (" + ", ".join(sizes) + ")") if sizes else "A verificação não encontrou o tamanho de saída"
-         + ": o tamanho não será forçado. Use --size LARGURAxALTURA se o encoder abrir no tamanho errado.")
     return None
 
 
@@ -6907,19 +6923,30 @@ def audio_offset(ff, src, a):
 
 def mp4_audio_offset(path):
     """
-    Where the first audio sample sits on the player timeline, relative to the first displayed video frame (seconds, may be
-    negative), from the edit lists of both tracks: empty edit (delay added by the cut / capture), media_time (audio trimmed at
-    its start) and the video's own origin. The rendered audio starts at its own sample 0, so this is the offset it needs.
-    None when the file has no audio track tables.
+    Calcula onde a primeira amostra *decodificável* de áudio está na timeline 
+    do player em relação ao primeiro quadro de vídeo.
     """
     tables = mp4_tables(str(path))
-    at = next((t for t in tables if t.get("handler") == "soun"), None)
+    at = next((t for t in tables if t.get("handler") == "soun" or t.get("fourcc") == "mhm1"), None)
     vt = next((t for t in tables if t.get("handler") == "vide"), None)
     if at is None or not at.get("dts"):
         return None
-    a0 = mp4_present(at, 0)
+    
+    # O mpeghDecoder Fraunhofer descarta tudo até o primeiro pacote de Configuração (ptype == 1).
+    # Encontramos esse índice para saber de onde o WAV decodificado realmente começa.
+    first_decodable_idx = 0
+    try:
+        for i, smp in enumerate(_mp4_samples(str(path), limit=2000)):
+            if any(ptype == 1 for ptype, _, _ in mhas_packets(smp)):
+                first_decodable_idx = i
+                break
+    except Exception:
+        pass
+        
+    aK = mp4_present(at, first_decodable_idx)
     v0 = min((mp4_present(vt, k) for k in range(min(len(vt["dts"]), 64))), default=0.0) if vt and vt.get("dts") else 0.0
-    return round(a0 - v0, 3)
+    
+    return round(aK - v0, 3)
 
 
 def first_pts(ff, path, kind, index=0):
@@ -6950,15 +6977,16 @@ def check_audio_sync(ff, out, n_rendered, expected, tol=0.05):
     return rows, bad
 
 
-def build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src_audio, items=(), offset=0.0, keep_original=True, target=None):
+def build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src_audio, items=(), offset=0.0, keep_original=True, target=None, probe=False):
     enc = getattr(a, "encoder", "x265")
     extra = enc_extra(a)
     cmd = [ff, "-hide_banner", "-y", "-nostdin", "-nostats", "-progress", "pipe:1", "-i", str(src)]
-    for it in items:                                                   # rendered presets: one input each
+    for it in items:
+        # O FFMPEG já aparou o pre-roll negativo direto no WAV, tornando o sincronismo sample-accurate.
+        # Só injetamos offset se o áudio tiver nascido DEPOIS do vídeo (gap positivo, sem dados pra cobrir).
         if offset > 0:
-            cmd += ["-itsoffset", f"{offset:.3f}"]                     # delay: the audio starts later than the video
-        elif offset < 0:
-            cmd += ["-ss", f"{-offset:.3f}"]                           # the audio starts before the first frame: drop that stretch
+            cmd += ["-itsoffset", f"{offset:.3f}"]
+        # REMOVIDO: a lógica de offset negativo, que antes usava ["-ss", f"{-offset:.3f}"]
         cmd += ["-i", it["path"]]
     cmd += ["-map", "0:v:0"]
     titles = []
@@ -6972,6 +7000,11 @@ def build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src_audio, item
     for j, t in enumerate(titles):
         cmd += [f"-metadata:s:a:{j}", f"title={t}", f"-metadata:s:a:{j}", f"handler_name={t}",
                 f"-disposition:a:{j}", "default" if j == 0 else "0"]
+    if probe:                                                          # a one-second dry run of the muxing: same maps/audio, video copied
+        cmd += ["-c:v", "copy", "-c:a", "copy", "-t", "1"]
+        if MUX_FORMATS.get(out.suffix.lower()) in ("mp4", "mov"):
+            cmd += ["-movflags", "+faststart"]
+        return cmd + ["-f", MUX_FORMATS[out.suffix.lower()], str(target)]
     cmd += ["-vf", ("lcevc," if use_lcevc else "") + f"setparams={HDR10_TAGS}"]
     if size:
         cmd += ["-s", size]
@@ -7057,10 +7090,7 @@ def cmd_transcode(a):
              "Confira a saída com ffprobe -show_frames.")
     hdr = probe_hdr10(ff, src)
     say(f"HDR10: {hdr10_summary(hdr)}")
-    measured = verify_enhancement(ff, str(src), a.verify_frames) if use_lcevc else None
-    if measured and measured[1] == 0:
-        note("Sem enhancement LCEVC: a saída teria só a camada base (use --no-lcevc para um arquivo sem LCEVC).")
-    size = pick_size(a, measured) or (v["size"] if not use_lcevc else None)
+    size = pick_size(a) or (v["size"] if not use_lcevc else None)
     say(f"Tamanho de saída: {size or 'não forçado (o filtro decide)'}")
     step("probe", "done", f"HDR10 {hdr['src'] == 'stream' and 'do stream' or 'padrão'} · saída {size or 'automática'}")
     progress("probe", 1.0, force=True)
@@ -7103,20 +7133,28 @@ def cmd_transcode(a):
         part = out.with_name(out.name + ".part")
         n_src = len(info["audio"])
         total = min(info["duration"] or 0, float(a.limit)) if a.limit else (info["duration"] or 0)
-        attempts = [True, False] if (render and a.original_audio == "keep" and n_src) else [a.original_audio == "keep" or a.audio == "copy"]
+        keep = a.original_audio == "keep" or a.audio == "copy"
+        if render and a.original_audio == "keep" and n_src and not a.dry_run:
+            # Can this ffmpeg/container hold the original MPEG-H track next to the rendered ones? Find out with a one-second
+            # copy of the muxing instead of failing at the end of the (long) encode and encoding the video twice.
+            pr = part.with_name(part.name + ".probe")
+            pcmd = build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src, items, offset, True, target=pr, probe=True)
+            try:
+                prc = subprocess.run(pcmd, capture_output=True, text=True, errors="replace").returncode
+            except OSError:
+                prc = 0
+            finally:
+                pr.unlink(missing_ok=True)
+            if prc != 0:
+                note("Este ffmpeg/contêiner não consegue guardar a trilha MPEG-H original: ela não será incluída.")
+                keep = False
         step("encode", "running", out.name)
-        rc, tail = 0, ""
-        for k, keep in enumerate(attempts):
-            cmd = build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src, items, offset, keep, target=None if a.dry_run else part)
-            if a.dry_run:
-                say(subprocess.list2cmdline(cmd))
-                succeeded = True
-                return 0
-            rc, tail = run_ffmpeg_progress(cmd, total, "encode")
-            if rc != 0 and k + 1 < len(attempts) and re.search(r"mhm1|mpegh|not currently supported|Could not write header|codec not", tail, re.I):
-                note("Este ffmpeg/contêiner não consegue guardar a trilha MPEG-H original: tentando de novo sem ela.")
-                continue
-            break
+        cmd = build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src, items, offset, keep, target=None if a.dry_run else part)
+        if a.dry_run:
+            say(subprocess.list2cmdline(cmd))
+            succeeded = True
+            return 0
+        rc, tail = run_ffmpeg_progress(cmd, total, "encode")
         got = media_duration(ff, part) if part.is_file() else None
         if rc != 0:
             if "Error flushing BSFs" in tail and got and total and abs(got - total) <= max(2.0, total * 0.005):
@@ -7215,7 +7253,7 @@ def locate_frame(path, a):
 def decode_frame_rgb48(ff, src, loc, a, size, use_lcevc):
     """One frame -> uint16 RGB array (full range, still PQ-coded BT.2020)."""
     import numpy as np
-    w, h = (int(x) for x in size.split("x"))
+    wh = f"{size.replace('x', ':')}" if size else ""
     pre = "lcevc," if use_lcevc else ""
     if a.slow_seek:
         sel, seek = f"select=gte(t\\,{max(0.0, loc['pts'] - loc['fd'] / 2):.6f})", []
@@ -7223,7 +7261,7 @@ def decode_frame_rgb48(ff, src, loc, a, size, use_lcevc):
         sel = f"select=eq(n\\,{loc['skip']})"
         seek = ["-noaccurate_seek", "-ss", f"{loc['idr_pts'] + loc['fd'] / 2:.6f}"]
     vf = (f"{pre}{sel},showinfo,setparams={HDR10_TAGS},"
-          f"scale={w}:{h}:in_color_matrix=bt2020:in_range=tv:out_range=full:flags=accurate_rnd+full_chroma_int+bicubic,"
+          f"scale={wh + ':' if wh else ''}in_color_matrix=bt2020:in_range=tv:out_range=full:flags=accurate_rnd+full_chroma_int+bicubic,"
           "format=rgb48le")
     cmd = [ff, "-hide_banner", "-nostdin", *seek, "-i", str(src), "-map", "0:v:0", "-vf", vf, "-frames:v", "1", "-f", "rawvideo", "-"]
     log("$ " + subprocess.list2cmdline(cmd))
@@ -7232,7 +7270,12 @@ def decode_frame_rgb48(ff, src, loc, a, size, use_lcevc):
     data = p.stdout.read()
     rc = p.wait()
     txt = err.text()
-    if rc != 0 or len(data) < w * h * 6:
+    if size:
+        w, h = (int(x) for x in size.split("x"))
+    else:                                                              # the size the lcevc filter produced (showinfo prints it)
+        m = re.search(r"\bs:(\d+)x(\d+)", txt)
+        w, h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+    if rc != 0 or not w or len(data) < w * h * 6:
         raise Fail(f"Não consegui decodificar o quadro (ffmpeg código {rc}, {len(data)} de {w * h * 6} bytes):\n{txt[-900:]}")
     m = re.search(r"pts_time:(-?[\d.]+)", txt)
     if m and not a.slow_seek:
@@ -7412,11 +7455,8 @@ def cmd_frame(a):
         note(f"O tempo pedido ({fmt_clock(loc['treq'])}) está fora do vídeo ({fmt_clock(loc['first'])} a {fmt_clock(loc['last'])}): "
              f"usando o quadro mais próximo.")
     say(f"Quadro #{loc['rank'] + 1} (ordem de exibição) em {fmt_clock(loc['pts'])} · decodificando a partir do IDR em {fmt_clock(loc['idr_pts'])} (+{loc['skip']} quadros)")
-    measured = verify_enhancement(ff, str(src), min(8, loc["skip"] + 2), start=None if a.slow_seek else loc["idr_pts"] + loc["fd"] / 2) if use_lcevc else None
-    size = pick_size(a, measured) or (info["video"]["size"] if not use_lcevc else None)
-    if not size:
-        raise Fail("Não consegui determinar o tamanho do quadro pela verificação; informe --size LARGURAxALTURA.")
-    step("probe", "done", f"tamanho {size}")
+    size = pick_size(a) or (info["video"]["size"] if not use_lcevc else None)     # None: the size comes out of the lcevc filter
+    step("probe", "done", f"tamanho {size or 'definido pelo filtro lcevc'}")
     step("decode", "running")
     rgb = decode_frame_rgb48(ff, src, loc, a, size, use_lcevc)
     step("decode", "done", f"{rgb.shape[1]}x{rgb.shape[0]}")
@@ -7629,8 +7669,8 @@ def _fmt_dur(sec):
 
 def cmd_recover(a):
     """Finishes the MP4 of a recording that was interrupted, from the files it left in its temporary folder."""
-    set_steps([("scan", "Analisar a pasta"), ("package", "Empacotar o MP4 (MP4Box)"), ("verify", "Verificar o LCEVC")])
-    set_stages({"scan": 5, "package": 85, "verify": 10})
+    set_steps([("scan", "Analisar a pasta"), ("package", "Empacotar o MP4 (MP4Box)")])
+    set_stages({"scan": 5, "package": 95})
     step("scan", "running")
     src = recover_probe(a.folder)
     for n_ in src["notes"]:
@@ -7686,16 +7726,10 @@ def cmd_recover(a):
                           first_aud_sec=src["first_aud_sec"], sst=src["subtitles"], want_subs=src["want_subs"], sub_fmt=src["sub_fmt"],
                           sidecar=src["sidecar"], keep_lead_in=bool(a.keep_lead_in or src["keep_lead_in"]), final_mp4=final,
                           fps_hint=float(a.fps), clog=clog, post_set=post_set)
-    step("verify", "running")
-    post_set("Verificando o enhancement LCEVC (ffmpeg)")
-    verify = verify_enhancement(ffmpeg_bin, str(final), 300) if ffmpeg_bin else None
-    step("verify", "done" if verify else "skipped", f"{verify[1]}/{verify[0]} quadros com enhancement" if verify else "ignorado")
     rows = [["Pasta recuperada", str(work)], ["Formato", src["layout_label"]], ["Taxa de quadros", f"{pk['fps']} fps" if pk.get("fps") else "—"],
             ["Áudio", "sim" if src["has_audio"] or src["video"] is None else "não"], ["Atraso do áudio", f"{pk['delay_ms']} ms"]]
     if pk["lead"]:
         rows.append(["Início aparado", pk["lead"]["text"]])
-    if verify:
-        rows.append(["Enhancement", f"{verify[1]}/{verify[0]} quadros"])
     ev(type="result", out=str(final), outputs=[{"kind": "capture", "title": "gravação recuperada", "path": str(final), "size": pk["size"]}], notes=NOTES, rows=rows)
     if a.delete_temp:
         n_files, n_bytes = dir_stats(work)
@@ -8533,7 +8567,7 @@ def build_parser():
         if "mp4box" in which:
             sp.add_argument("--mp4box", "--mp4box-binary-path", default="", metavar="PATH", help="MP4Box executable")
         if "ffmpeg" in which:
-            sp.add_argument("--ffmpeg", "--ffmpeg-binary-path", default="", metavar="PATH", help="ffmpeg executable (DTV+/LCEVC build for the enhancement check)")
+            sp.add_argument("--ffmpeg", "--ffmpeg-binary-path", default="", metavar="PATH", help="ffmpeg executable (DTV+/LCEVC build with the lcevc filter)")
         if "ffplay" in which:
             sp.add_argument("--ffplay", default="", metavar="PATH", help="ffplay executable (video preview; a build with the lcevc filter shows the enhancement)")
         if "mpegh" in which:
@@ -8686,8 +8720,7 @@ def build_parser():
     def video_input_flags(sp):
         sp.add_argument("input", help="single-track MP4 made by ts-tv3 / mp4-cut (VVC + LCEVC SEI + MPEG-H)")
         sp.add_argument("--no-lcevc", action="store_true", help="source without LCEVC (plain HDR10 file): skip the lcevc filter")
-        sp.add_argument("--size", default="", metavar="WxH", help="force the output size (default: the one measured by the LCEVC verification)")
-        sp.add_argument("--no-size-fix", action="store_true", help="never force a size, even if the verification found one")
+        sp.add_argument("--size", default="", metavar="WxH", help="force the output size (default: the lcevc filter decides)")
         sp.add_argument("--outdir", default="")
         sp.add_argument("--overwrite", action="store_true")
 
@@ -8710,7 +8743,6 @@ def build_parser():
                       help="extra encoder parameters: x265 'k=v:k=v', SVT-AV1 'k=v:k=v', NVENC '-opt val ...' (appended as-is)")
     s_tc.add_argument("--nvenc-params", default="", metavar="'-opt val ...'", help="same as --encoder-params with an NVENC encoder (older name)")
     s_tc.add_argument("--x265-params", default="", metavar="K=V:K=V", help="same as --encoder-params with x265 (older name)")
-    s_tc.add_argument("--verify-frames", type=int, default=48, help="frames decoded by the LCEVC verification (default: 48)")
     s_tc.add_argument("--limit", type=float, default=0, metavar="SEC", help="encode only the first SEC seconds (quick test; the audio is still rendered in full)")
     s_tc.add_argument("--dry-run", action="store_true", help="show the ffmpeg command and stop")
     s_tc.add_argument("--audio", choices=("render", "copy", "none"), default="render",
