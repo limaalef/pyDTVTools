@@ -7647,6 +7647,535 @@ def _recover_dash_capture(folder):
             "state": j.get("state", "desconhecido"), "mpd_url": j.get("mpd_url", ""), "notes": notes}
 
 
+# ── layout 2: DASH segments copied by hand into parts folders ──
+# Each part holds the segments (rep-<time>.m4s), the init files and the partial manifests (local_<n>.mpd) of one stretch of a recording.
+# The parts are read as ONE stream: segments are keyed by (representation, time), duplicates between parts are dropped, and the
+# timeline is checked for holes (inside a part and at every boundary between parts) before anything is merged.
+PART_RX = re.compile(r"^parte[\s_-]*(\d+)$", re.I)
+SEG_FILE_RX = re.compile(r"^(?P<rep>.+)-(?P<t>\d+)\.m4s$", re.I)
+MPD_FILE_RX = re.compile(r"^local_(\d+)\.mpd$", re.I)
+SYNC_MHAS = b"\xC0\x01\xA5"
+REC_TOL_S = 0.002                      # a hole smaller than this between two segments is rounding, not a loss
+KIND_LABEL = {"vvc_base": "Vídeo VVC", "lcevc_enh": "LCEVC", "audio": "Áudio MPEG-H", "subtitle": "Legenda"}
+INIT_TAGS = ((b"lvc1", "lcevc_enh"), (b"vvc1", "vvc_base"), (b"vvi1", "vvc_base"), (b"mhm1", "audio"), (b"mhm2", "audio"),
+             (b"mha1", "audio"), (b"mha2", "audio"), (b"stpp", "subtitle"), (b"wvtt", "subtitle"), (b"tx3g", "subtitle"))
+
+
+def m4s_span(path, default_dur=0):
+    """
+    Timing and integrity of one media segment, read from its first bytes only (moof + the mdat header):
+    {start, dur, n, ok, why}; start/dur are in ticks of the track timescale (start None without tfdt).
+    A segment cut short by an interrupted download has ok=False.
+    """
+    res = {"start": None, "dur": 0, "n": 0, "ok": False, "why": ""}
+    moof, mdat_end, pos = None, None, 0
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            while pos + 8 <= size:
+                f.seek(pos)
+                h = f.read(16)
+                sz, typ, hl = struct.unpack(">I", h[:4])[0], h[4:8], 8
+                if sz == 1 and len(h) >= 16:
+                    sz, hl = struct.unpack(">Q", h[8:16])[0], 16
+                elif sz == 0:
+                    sz = size - pos
+                if sz < hl:
+                    break
+                if typ == b"moof" and moof is None:
+                    if pos + sz > size:
+                        res["why"] = "moof truncado"
+                        return res
+                    f.seek(pos)
+                    moof = f.read(sz)
+                elif typ == b"mdat":
+                    mdat_end = pos + sz
+                    break
+                pos += sz
+    except OSError as e:
+        res["why"] = str(e)
+        return res
+    if moof is None:
+        res["why"] = "vazio ou sem moof"
+        return res
+    try:
+        for bt, ps, be in mp4_iter(moof):
+            if bt != b"moof":
+                continue
+            for tt, tps, tbe in mp4_iter(moof, ps, be):
+                if tt != b"traf":
+                    continue
+                d_dur = default_dur
+                for ct, cps, cbe in mp4_iter(moof, tps, tbe):
+                    if ct == b"tfhd":
+                        fl, q = int.from_bytes(moof[cps + 1:cps + 4], "big"), cps + 8
+                        if fl & 1:
+                            q += 8
+                        if fl & 2:
+                            q += 4
+                        if fl & 8:
+                            d_dur = struct.unpack(">I", moof[q:q + 4])[0]
+                    elif ct == b"tfdt" and res["start"] is None:
+                        res["start"] = struct.unpack(">Q", moof[cps + 4:cps + 12])[0] if moof[cps] == 1 else struct.unpack(">I", moof[cps + 4:cps + 8])[0]
+                    elif ct == b"trun":
+                        fl, cnt, q = int.from_bytes(moof[cps + 1:cps + 4], "big"), struct.unpack(">I", moof[cps + 4:cps + 8])[0], cps + 8
+                        if fl & 1:
+                            q += 4
+                        if fl & 4:
+                            q += 4
+                        for _ in range(cnt):
+                            du = d_dur
+                            if fl & 0x100:
+                                du = struct.unpack(">I", moof[q:q + 4])[0]
+                                q += 4
+                            q += 4 * ((1 if fl & 0x200 else 0) + (1 if fl & 0x400 else 0) + (1 if fl & 0x800 else 0))
+                            res["dur"] += du
+                            res["n"] += 1
+    except (struct.error, IndexError):
+        res["why"] = "moof ilegível"
+        return res
+    if mdat_end is None:
+        res["why"] = "sem mdat (truncado)"
+    elif mdat_end > size:
+        res["why"] = f"truncado ({human(size)} de {human(mdat_end)})"
+    elif res["n"] == 0:
+        res["why"] = "sem amostras"
+    else:
+        res["ok"] = True
+    return res
+
+
+def init_kind(path):
+    """What an init file carries (vvc_base / lcevc_enh / audio / subtitle) from its sample entry type, '' when unknown."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError:
+        return ""
+    return next((k for tag, k in INIT_TAGS if tag in data), "")
+
+
+def _init_candidates(inits, rep):
+    """Init files that may belong to representation `rep` (lower-case name -> path); the LCEVC 'decoder' variants come first."""
+    r = rep.lower()
+    return [inits[n] for n in (f"{r}-decoder-init.mp4", f"{r}-decoder.mp4", f"{r}-init.mp4") if n in inits]
+
+
+def _find_parts(folder):
+    parts = sorted((int(m.group(1)), d) for d in Path(folder).iterdir() if d.is_dir() and (m := PART_RX.match(d.name)))
+    if not parts and any(SEG_FILE_RX.match(p.name) for p in Path(folder).glob("*.m4s")):
+        parts = [(1, Path(folder))]                     # a single part given directly
+    return parts
+
+
+def _analyze_kind(km):
+    """Holes, overlaps and part boundaries of one track, from the segments that are intact."""
+    ts = km["ts"]
+    ok = {t: r for t, r in km["segs"].items() if r["span"]["ok"]}
+    seq = sorted((t, r["dur"]) for t, r in ok.items())
+    res = {"count": len(seq), "bad": sorted(t for t, r in km["segs"].items() if not r["span"]["ok"]), "samples": sum(r["span"]["n"] for r in ok.values()),
+           "gaps": [], "overlaps": [], "first": None, "end": None, "media_sec": sum(d for _, d in seq) / ts, "typical": 0.0, "bounds": []}
+    if seq:
+        durs = sorted(d for _, d in seq if d)
+        typ = durs[len(durs) // 2] if durs else 0
+        res.update(first=seq[0][0], end=seq[-1][0] + seq[-1][1], typical=typ / ts)
+        for (t, d), (t2, _) in zip(seq, seq[1:]):
+            g = (t2 - (t + d)) / ts
+            if g > REC_TOL_S:
+                res["gaps"].append({"at": (t + d) / ts, "sec": g, "missing": max(1, round(g / (typ / ts))) if typ else 1})
+            elif g < -REC_TOL_S:
+                res["overlaps"].append({"at": t2 / ts, "sec": -g})
+    present = sorted(km["per_part"])
+    for a_n, b_n in zip(present, present[1:]):
+        A = [x for x in km["per_part"][a_n] if x[2]]
+        B = [x for x in km["per_part"][b_n] if x[2]]
+        b = {"from": a_n, "to": b_n, "status": "sem dados", "sec": 0.0, "shared": 0}
+        if A and B:
+            a_first, a_end, b_first = min(x[0] for x in A), max(x[0] + x[1] for x in A), min(x[0] for x in B)
+            delta = (b_first - a_end) / ts
+            shared = len({x[0] for x in A} & {x[0] for x in B})
+            b.update(sec=delta, shared=shared)
+            if b_first < a_first:
+                b["status"] = "fora de ordem"
+            elif abs(delta) <= REC_TOL_S:
+                b["status"] = "completa"
+            elif delta > 0:
+                b["status"] = "lacuna"
+            else:
+                b["status"] = "sobreposta" if shared else "desalinhada"
+        res["bounds"].append(b)
+    return res
+
+
+def _bound_text(b):
+    s = b["status"]
+    if s == "completa":
+        return "completa"
+    if s == "lacuna":
+        return f"LACUNA de {b['sec']:.2f} s"
+    if s == "sobreposta":
+        return f"sobreposta ({b['shared']} segmento(s) repetido(s), descartados)"
+    if s == "desalinhada":
+        return f"desalinhada (volta {-b['sec']:.2f} s sem repetir segmentos)"
+    return s
+
+
+@recover_layout("dash-parts", "Captura DASH em pastas particionadas")
+def _recover_dash_parts(folder):
+    parts = _find_parts(folder)
+    if not parts:
+        return None
+    notes, infos = [], []
+    for n, d in parts:
+        info = {"n": n, "dir": d, "segs": {}, "inits": {}, "mpds": [], "mpd_bad": 0, "mpd_holes": []}
+        for p in sorted(d.iterdir()):
+            if not p.is_file():
+                continue
+            m = SEG_FILE_RX.match(p.name)
+            if m:
+                info["segs"].setdefault(m.group("rep"), {})[int(m.group("t"))] = p
+            elif p.suffix.lower() == ".mp4":
+                info["inits"][p.name.lower()] = p
+            elif (mm := MPD_FILE_RX.match(p.name)):
+                info["mpds"].append((int(mm.group(1)), p))
+        infos.append(info)
+    if not any(i["segs"] for i in infos):
+        return None
+    for i in infos:
+        if not i["segs"]:
+            notes.append(f"A parte {i['n']} não tem nenhum segmento .m4s.")
+    progress("scan", 0.02, "Lendo os MPDs parciais…", force=True)
+
+    # 1. what the partial manifests say existed (video/LCEVC always; audio and subtitles only when a manifest lists them)
+    expected, mpd_reps, mpd_ts, sub_meta = {}, {}, {}, None
+    tmpd = tempfile.mkdtemp(prefix="dtvrec_")
+    try:
+        for info in infos:
+            idxs = sorted(i for i, _ in info["mpds"])
+            for _, p in sorted(info["mpds"]):
+                try:
+                    tracks = parse_mpd_tasks(p.read_bytes(), "http://x/m.mpd", tmpd, subs=True)[0]
+                except Exception:
+                    info["mpd_bad"] += 1
+                    continue
+                for k in DASH_KINDS + ("subtitle",):
+                    meta = tracks[k]["meta"]
+                    if not meta:
+                        continue
+                    mpd_reps.setdefault(k, meta["rep_id"])
+                    mpd_ts.setdefault(k, meta["timescale"])
+                    if meta["rep_id"] != mpd_reps[k]:
+                        continue
+                    ex = expected.setdefault(k, {})
+                    for t, _u, _p, dur in tracks[k]["segs"]:
+                        ex[t] = dur
+                    if k == "subtitle":
+                        sub_meta = meta
+            if idxs:
+                info["mpd_holes"] = sorted(set(range(idxs[0], idxs[-1] + 1)) - set(idxs))
+            if info["mpd_bad"]:
+                notes.append(f"Parte {info['n']}: {info['mpd_bad']} MPD(s) parcial(is) ilegível(is) foram ignorados.")
+            if info["mpd_holes"]:
+                h = info["mpd_holes"]
+                notes.append(f"Parte {info['n']}: a numeração dos MPDs parciais tem {len(h)} falta(s) (local_{h[0]:03d}"
+                             + (f" … local_{h[-1]:03d}" if len(h) > 1 else "") + ").")
+    finally:
+        shutil.rmtree(tmpd, ignore_errors=True)
+
+    # 2. which representation is what
+    all_reps = {}
+    for info in infos:
+        for rep, segs in info["segs"].items():
+            all_reps[rep] = all_reps.get(rep, 0) + len(segs)
+    rep_kind = {r: k for k, r in mpd_reps.items()}
+    for rep in all_reps:
+        if rep in rep_kind:
+            continue
+        kind = ""
+        for info in infos:
+            kind = next((k for k in (init_kind(c) for c in _init_candidates(info["inits"], rep)) if k), "")
+            if kind:
+                break
+        rep_kind[rep] = kind or ("audio" if rep.lower().startswith("a") else "")
+    chosen = {k: r for k, r in mpd_reps.items() if r in all_reps}
+    for rep, kind in rep_kind.items():
+        if kind and rep in all_reps and (kind not in chosen or (kind not in mpd_reps and all_reps[rep] > all_reps[chosen[kind]])):
+            chosen[kind] = rep
+    for rep in all_reps:
+        if rep not in chosen.values():
+            notes.append(f"Representação '{rep}' ({all_reps[rep]} segmentos) ignorada: " +
+                         ("já existe outra do mesmo tipo (" + KIND_LABEL.get(rep_kind.get(rep, ""), "?") + ")." if rep_kind.get(rep) else "não foi possível identificar o que ela carrega."))
+
+    # 3. init files (the first part that has a usable one; the other parts are compared with it)
+    inits = {}
+    for kind, rep in chosen.items():
+        first, differs = None, []
+        for info in infos:
+            for cand in _init_candidates(info["inits"], rep):
+                data = cand.read_bytes()
+                if _find_box(data, b"mdhd"):
+                    ts_, nlen, params, ddur = parse_init_file(cand)
+                    cur = {"path": cand, "ts": ts_, "nlen": nlen, "params": params, "ddur": ddur, "part": info["n"]}
+                    if first is None:
+                        first = cur
+                    elif (cur["ts"], cur["nlen"], cur["params"]) != (first["ts"], first["nlen"], first["params"]):
+                        differs.append(info["n"])
+                    break
+        if first is None and kind in mpd_ts:
+            first = {"path": None, "ts": mpd_ts[kind], "nlen": 4, "params": b"", "ddur": 0, "part": None}
+            notes.append(f"{KIND_LABEL[kind]}: nenhum arquivo init utilizável; usando o timescale do MPD ({mpd_ts[kind]}).")
+        elif first is None:
+            notes.append(f"{KIND_LABEL[kind]}: nenhum arquivo init utilizável encontrado nas partes.")
+        if differs:
+            notes.append(f"{KIND_LABEL[kind]}: o init das partes {', '.join(map(str, differs))} difere do da parte {first['part']}; "
+                         "valem os parâmetros em banda dos próprios segmentos.")
+        inits[kind] = first
+
+    # 4. every segment of every part -> one table per track
+    total = sum(len(s) for i in infos for r, s in i["segs"].items() if r in chosen.values())
+    done, K = 0, {}
+    for kind, rep in chosen.items():
+        ini = inits.get(kind)
+        ts = (ini or {}).get("ts") or mpd_ts.get(kind) or 90000
+        km = {"rep": rep, "ts": ts, "segs": {}, "per_part": {}, "dups": 0, "dup_diff": 0}
+        for info in infos:
+            for t, p in sorted(info["segs"].get(rep, {}).items()):
+                sp = m4s_span(p, (ini or {}).get("ddur", 0))
+                dur = sp["dur"] or round(expected.get(kind, {}).get(t, 0) * ts)
+                rec = {"part": info["n"], "path": p, "size": p.stat().st_size, "span": sp, "dur": dur}
+                km["per_part"].setdefault(info["n"], []).append((t, dur, sp["ok"]))
+                old = km["segs"].get(t)
+                if old is None:
+                    km["segs"][t] = rec
+                else:
+                    km["dups"] += 1
+                    if rec["size"] != old["size"]:
+                        km["dup_diff"] += 1
+                        if (sp["ok"], rec["size"]) > (old["span"]["ok"], old["size"]):
+                            km["segs"][t] = rec
+                done += 1
+                if done % 50 == 0:
+                    progress("scan", 0.05 + 0.9 * done / max(total, 1), f"Lendo segmentos… {done}/{total}")
+        K[kind] = km
+    progress("scan", 0.97, "Verificando a continuidade…", force=True)
+
+    # 5. do the parts complete each other?
+    A = {k: _analyze_kind(km) for k, km in K.items()}
+    rows = [["Partes", f"{len(infos)}: " + ", ".join(f"parte {i['n']} ({sum(len(s) for r, s in i['segs'].items() if r in chosen.values())} seg.)" for i in infos)],
+            ["MPDs parciais", ", ".join(f"parte {i['n']}: {len(i['mpds'])}" for i in infos) or "nenhum"]]
+    if not mpd_reps:
+        notes.append("Nenhum MPD parcial legível: a lista de segmentos esperados vem só dos arquivos .m4s.")
+    for kind in ("vvc_base", "lcevc_enh", "audio", "subtitle"):
+        if kind not in K:
+            continue
+        km, an, lab = K[kind], A[kind], KIND_LABEL[kind]
+        line = f"{an['count']} segmentos · {_fmt_dur(an['media_sec'])}"
+        if km["dups"]:
+            line += f" · {km['dups']} repetido(s) entre partes descartado(s)"
+        rows.append([lab, line])
+        if len(infos) > 1:
+            rows.append([f"Continuidade: {lab}", "; ".join(f"parte {b['from']}→{b['to']}: {_bound_text(b)}" for b in an["bounds"]) or "—"])
+        if km["dup_diff"]:
+            notes.append(f"{lab}: {km['dup_diff']} segmento(s) repetido(s) tinham tamanhos diferentes entre as partes; ficou o íntegro/maior.")
+        if an["bad"]:
+            notes.append(f"{lab}: {len(an['bad'])} segmento(s) danificado(s)/truncado(s) serão ignorados (ex.: "
+                         + ", ".join(f"{km['segs'][t]['path'].name} — {km['segs'][t]['span']['why']}" for t in an["bad"][:3]) + ").")
+        for b in an["bounds"]:
+            if b["status"] in ("lacuna", "fora de ordem", "desalinhada", "sem dados"):
+                notes.append(f"{lab}: entre a parte {b['from']} e a parte {b['to']} a continuidade falhou ({_bound_text(b)}).")
+        inner = [g for g in an["gaps"] if not any(b["status"] == "lacuna" and abs(b["sec"] - g["sec"]) < REC_TOL_S for b in an["bounds"])]
+        for g in inner[:5]:
+            notes.append(f"{lab}: lacuna de {g['sec']:.2f} s (~{g['missing']} segmento(s)) em {fmt_clock(g['at'] - (an['first'] or 0) / km['ts'])} da gravação.")
+        if len(inner) > 5:
+            notes.append(f"{lab}: mais {len(inner) - 5} lacuna(s) dentro das partes.")
+        for o in an["overlaps"][:3]:
+            notes.append(f"{lab}: segmentos se sobrepõem em {o['sec']:.2f} s (tempos desalinhados).")
+        ex = expected.get(kind)
+        if ex:                                              # what the manifests list but no part has
+            have = {t for t, r in km["segs"].items() if r["span"]["ok"]}
+            lo, hi = (min(have), max(have)) if have else (0, 0)
+            miss = sorted(t for t in ex if t not in have)
+            mid = [t for t in miss if lo < t < hi]
+            edge = len(miss) - len(mid)
+            if mid:
+                notes.append(f"{lab}: {len(mid)} segmento(s) listado(s) nos MPDs não estão em nenhuma parte (no meio da gravação).")
+            if edge:
+                rows.append([f"{lab}: fora das pontas", f"{edge} segmento(s) dos MPDs além do primeiro/último baixado (normal: o MPD adianta segmentos)"])
+    vk, lk, ak = K.get("vvc_base"), K.get("lcevc_enh"), K.get("audio")
+    if not vk:
+        notes.append("Nenhum segmento de vídeo VVC identificado: não há como montar o MP4.")
+    if not lk:
+        notes.append("Nenhum segmento LCEVC identificado: não há como montar o 4K.")
+    if vk and lk:                                           # base and enhancement must have the same instants
+        vs = {round(t / vk["ts"], 3) for t, r in vk["segs"].items() if r["span"]["ok"]}
+        ls = {round(t / lk["ts"], 3) for t, r in lk["segs"].items() if r["span"]["ok"]}
+        if vs - ls:
+            notes.append(f"{len(vs - ls)} segmento(s) VVC não têm o LCEVC correspondente: esses quadros ficarão sem enhancement.")
+        if ls - vs:
+            notes.append(f"{len(ls - vs)} segmento(s) LCEVC não têm o VVC correspondente e serão descartados.")
+        rows.append(["Pareamento VVC/LCEVC", f"{len(vs & ls)} de {len(vs)} segmentos de vídeo com LCEVC"])
+    if vk and ak and A["vvc_base"]["first"] is not None and A["audio"]["first"] is not None:
+        v0, v1 = A["vvc_base"]["first"] / vk["ts"], A["vvc_base"]["end"] / vk["ts"]
+        a0, a1 = A["audio"]["first"] / ak["ts"], A["audio"]["end"] / ak["ts"]
+        rows.append(["Áudio × vídeo", f"áudio {a0 - v0:+.2f} s no início, {a1 - v1:+.2f} s no fim, em relação ao vídeo"])
+        if a1 < v1 - 0.5:
+            notes.append(f"O áudio termina {v1 - a1:.1f} s antes do vídeo.")
+        if a0 > v0 + 0.5:
+            notes.append(f"O áudio começa {a0 - v0:.1f} s depois do vídeo.")
+    elif vk and not ak:
+        notes.append("Nenhum segmento de áudio MPEG-H nas partes: o MP4 sai sem áudio.")
+
+    sst = {"init": None, "ts": 0, "meta": None, "files": {}, "dur": {}, "found": False}
+    sk, si = K.get("subtitle"), inits.get("subtitle")
+    if sk and si and si.get("path"):
+        for t, r in sorted(sk["segs"].items()):
+            if r["span"]["ok"]:
+                sst["files"][t], sst["dur"][t] = r["path"], r["dur"] / si["ts"]
+        if sst["files"]:
+            meta = dict(sub_meta or {"rep_id": sk["rep"], "lang": ""})
+            meta.setdefault("timescale", si["ts"])
+            sst.update(init=si["path"], ts=si["ts"], meta=meta, found=True)
+    gaps_total = sum(len(a_["gaps"]) for a_ in A.values()) + sum(1 for a_ in A.values() for b in a_["bounds"] if b["status"] == "lacuna")
+    a_v = A.get("vvc_base")
+    media = sum(r["size"] for k in ("vvc_base", "lcevc_enh", "audio") if k in K for r in K[k]["segs"].values())
+    complete = bool(vk and lk and not gaps_total and not any(a_["bad"] for a_ in A.values()))
+    parts_info = [{"part": i["n"], "dir": str(i["dir"]), "mpds": len(i["mpds"]),
+                   "segments": {k: len(K[k]["per_part"].get(i["n"], [])) for k in K}} for i in infos]
+    return {"folder": Path(folder), "video": None, "audio": None, "ready_mp4": None, "timing_d": [], "timing_p": [1.0],
+            "frames": (a_v or {}).get("samples") or None, "duration": (a_v or {}).get("media_sec") or None, "has_audio": bool(ak),
+            "first_aud_sec": None, "subtitles": sst, "want_subs": bool(sst["found"]), "sub_fmt": "tx3g", "sidecar": False, "keep_lead_in": False,
+            "name": Path(folder).name, "out": Path(folder).parent / f"{Path(folder).name}.mp4",
+            "state": ("partes completas e contínuas" if complete else "partes com falhas (veja os avisos)") + f" · {len(infos)} parte(s)",
+            "mpd_url": "", "notes": notes, "rows": rows, "video_note": f"{human(media)} em segmentos", "audio_note": "não há" if not ak else f"{len(ak['segs'])} segmentos",
+            "media_bytes": media, "parts_info": parts_info, "complete": complete,
+            "analysis": {k: {x: v for x, v in a_.items() if x in ("count", "media_sec", "gaps", "bounds")} for k, a_ in A.items()},
+            "materialize": _materialize_dash_parts, "_K": K, "_inits": inits}
+
+
+def _materialize_dash_parts(src, work, post_set, a):
+    """Joins the parts into the same intermediates a live capture leaves (merged VVC+SEI stream, MHAS audio, frame timing) in `work`."""
+    from array import array
+    K, inits = src["_K"], src["_inits"]
+    vk, lk, ak = K.get("vvc_base"), K.get("lcevc_enh"), K.get("audio")
+    vi, li = inits.get("vvc_base"), inits.get("lcevc_enh")
+    if not (vk and lk and vi and li):
+        raise Fail("As partes não têm o vídeo VVC e a camada LCEVC (com os arquivos init): não dá para montar o 4K.")
+    temp_vvc, temp_aud = work / "_realtime_merged.vvc", work / "_realtime_audio.mhas"
+    timing_d, timing_p = array("d"), array("d")
+    v_ts, l_ts = vi["ts"], li["ts"]
+    first = {"v": None}
+
+    def write_frame(pts, dts, au):
+        f_vvc.write(au)
+        timing_d.append(dts / v_ts)
+        timing_p.append(pts / v_ts)
+
+    def on_start(pts, dts):
+        first["v"] = pts / v_ts
+        say(f"Início 4K (IRAP VVC + LCEVC) fixado em t={first['v']:.3f} s")
+
+    merger = LcevcMerger(write_frame, on_start)
+    entries = sorted([(t / v_ts, 1, t, r) for t, r in vk["segs"].items() if r["span"]["ok"]] +
+                     [(t / l_ts, 0, t, r) for t, r in lk["segs"].items() if r["span"]["ok"]], key=lambda e: (e[0], e[1]))
+    damaged, f_vvc = [], open(temp_vvc, "wb", buffering=1 << 22)
+    try:
+        if vi["params"]:
+            f_vvc.write(vi["params"])
+        for i, (_, which, t, r) in enumerate(entries):          # in time order, the LCEVC of an instant before its video: memory stays bounded
+            try:
+                if which == 0:
+                    for pts, _d, pay in parse_m4s_file(str(r["path"]), li["ddur"]):
+                        merger.add_lcevc(round(pts * v_ts / l_ts) if l_ts != v_ts else pts, pay)
+                else:
+                    for pts, dts, raw in parse_m4s_file(str(r["path"]), vi["ddur"]):
+                        merger.add_video(pts, dts, mp4_sample_to_annexb(raw, vi["nlen"]))
+            except (ValueError, struct.error, IndexError, OSError) as e:
+                damaged.append(f"{r['path'].name}: {e}")
+                continue
+            merger.pump()
+            if i % 20 == 0:
+                progress("merge", i / max(len(entries), 1), f"vídeo + LCEVC: {i}/{len(entries)} segmentos · {merger.written} quadros")
+                post_set("Unindo as partes (vídeo + LCEVC)", i / max(len(entries), 1), f"{merger.written} quadros")
+        merger.pump(final=True)
+    finally:
+        f_vvc.close()
+    if damaged:
+        note(f"{len(damaged)} segmento(s) de vídeo/LCEVC não puderam ser lidos e foram pulados (ex.: {damaged[0]}).")
+    if merger.written == 0:
+        raise Fail("Nenhum quadro de vídeo foi montado a partir das partes (não há IRAP com LCEVC pareado?).")
+    if merger.unpaired:
+        note(f"{merger.unpaired} quadro(s) no meio do vídeo ficaram sem LCEVC e foram mantidos sem enhancement (nenhum foi descartado).")
+    if merger.dropped_tail:
+        say(f"Final: {merger.dropped_tail} quadro(s) sem par LCEVC foram descartados.")
+
+    # audio: same rules as the live capture (start on the last MHAS sync at or before the video start; short holes are padded)
+    first_aud, aud_ok = None, False
+    if ak and inits.get("audio") and first["v"] is not None:
+        ai, FR = inits["audio"], 1024 / 48000.0
+        a_ts, lim = ai["ts"], first["v"] + 0.050
+        s = {"started": False, "cand": None, "exp": None, "last": None, "padded": 0, "big": [], "bad": 0}
+        with open(temp_aud, "wb", buffering=1 << 20) as fa:
+            def emit(a_sec, pay):
+                nonlocal first_aud
+                if first_aud is None:
+                    first_aud = a_sec
+                if s["exp"] is not None and s["last"] is not None:
+                    gap = a_sec - s["exp"]
+                    if gap > FR * 1.5:
+                        miss = int(round(gap / FR))
+                        if 0 < miss < 250:
+                            pad = s["last"] if s["last"].startswith(SYNC_MHAS) else SYNC_MHAS + s["last"]
+                            for _ in range(miss):
+                                fa.write(pad)
+                            s["padded"] += miss
+                        elif miss >= 250:
+                            s["big"].append((a_sec, gap))
+                fa.write(pay if pay.startswith(SYNC_MHAS) else SYNC_MHAS + pay)
+                s["last"], s["exp"] = pay, a_sec + FR
+
+            order = sorted(ak["segs"])
+            for j, t in enumerate(order):
+                r = ak["segs"][t]
+                if not r["span"]["ok"] or (t + r["dur"]) / a_ts < first["v"] - 2.0:
+                    continue
+                try:
+                    smp = parse_m4s_file(str(r["path"]), ai["ddur"])
+                except (ValueError, struct.error, IndexError, OSError):
+                    s["bad"] += 1
+                    continue
+                for pts, _d, pay in smp:
+                    a_sec = pts / a_ts
+                    if not s["started"]:
+                        if a_sec <= lim:
+                            if pay.startswith(SYNC_MHAS):
+                                s["cand"] = (a_sec, pay)
+                            continue
+                        if s["cand"] is None and not pay.startswith(SYNC_MHAS):
+                            continue
+                        s["started"] = True
+                        if s["cand"]:
+                            emit(*s["cand"])
+                    emit(a_sec, pay)
+                progress("merge", 0.9 + 0.1 * j / max(len(order), 1), f"áudio: {j}/{len(order)} segmentos")
+        aud_ok = first_aud is not None
+        if aud_ok:
+            say(f"Ponto de sincronismo do áudio em {first_aud:.3f} s (deslocamento: {round((first_aud - first['v']) * 1000)} ms)")
+        else:
+            note("Não encontrei um quadro de áudio MPEG-H com sincronismo no intervalo do vídeo: o MP4 sai sem áudio.")
+        if s["bad"]:
+            note(f"{s['bad']} segmento(s) de áudio ilegíveis foram pulados.")
+        if s["padded"]:
+            note(f"Áudio: {s['padded']} quadro(s) repetidos para cobrir perdas curtas e manter o sincronismo.")
+        for a_sec, gap in s["big"][:3]:
+            note(f"Áudio: lacuna de {gap:.1f} s em {a_sec:.1f} s é longa demais para ser preenchida; o áudio depois dela ficará adiantado em {gap:.1f} s.")
+    elif ak:
+        note("Falta o init do áudio: o MP4 sai sem áudio.")
+    sst = src["subtitles"]
+    want_subs = bool(sst["found"]) and not getattr(a, "no_subtitles", False)
+    return {"video": temp_vvc, "audio": temp_aud if aud_ok else None, "timing_d": timing_d, "timing_p": timing_p, "frames": merger.written,
+            "duration": (max(timing_p) - min(timing_p)) if len(timing_p) > 1 else None, "has_audio": aud_ok, "first_aud_sec": first_aud,
+            "want_subs": want_subs, "sub_fmt": getattr(a, "subtitle_format", None) or "tx3g", "sidecar": bool(getattr(a, "subtitle_sidecar", False))}
+
+
 def recover_probe(folder):
     folder = Path(folder).resolve()
     if not folder.is_dir():
@@ -7705,6 +8234,19 @@ def cmd_recover(a):
     def post_set(label, frac=None, detail=""):
         ev(type="live", phase="post", label=label, frac=frac if frac is not None else -1, detail=detail)
 
+    mat = src.get("materialize")
+    if mat:                                   # layouts made of loose segments: build the intermediates in a work folder of their own
+        work = (Path(a.tmpdir).resolve() / f"{src['folder'].name}_rectmp") if a.tmpdir else src["folder"] / ".dtv_recover_work"
+        if work.exists() and not safe_rmtree(work):
+            raise Fail(f"A pasta de trabalho {work} já existe e não foi criada por este programa; use --tmpdir.")
+        make_tmp_dir(work)
+        check_free_space(work, int(src.get("media_bytes", 0) * 2.2) + (64 << 20), "unir as partes e montar o MP4", hard=False)
+        step("merge", "running", f"{len(src.get('parts_info', []))} parte(s)")
+        src.update(mat(src, work, post_set, a))
+        step("merge", "done", f"{src['frames']} quadros" + (" + áudio" if src["has_audio"] else ""))
+        progress("merge", 1.0, force=True)
+    else:
+        step("merge", "skipped", "a pasta já tem o fluxo unido")
     step("package", "running")
     if src["video"] is None:
         ready = work / "capture_out.mp4"
@@ -7731,7 +8273,8 @@ def cmd_recover(a):
     if pk["lead"]:
         rows.append(["Início aparado", pk["lead"]["text"]])
     ev(type="result", out=str(final), outputs=[{"kind": "capture", "title": "gravação recuperada", "path": str(final), "size": pk["size"]}], notes=NOTES, rows=rows)
-    if a.delete_temp:
+    # for loose-segment layouts `work` is the derived folder (the parts stay untouched), so it goes unless --keep-temp
+    if a.delete_temp or (mat and not a.keep_temp):
         n_files, n_bytes = dir_stats(work)
         if safe_rmtree(work):
             clog("INFO", f"Pasta temporária apagada: {work} ({n_files} arquivos, {human(n_bytes)})")
@@ -8684,6 +9227,11 @@ def build_parser():
     s_rec.add_argument("--fps", type=float, default=59.94, help="frame rate for folders without the timing journal (default 59.94)")
     s_rec.add_argument("--keep-lead-in", action="store_true", help="keep the start that has no decodable video/audio (by default it is trimmed)")
     s_rec.add_argument("--delete-temp", action="store_true", help="delete the temporary folder after a successful recovery (default: keep it)")
+    s_rec.add_argument("--tmpdir", "--tmp-dir", default="", help="base folder of the work folder used by layouts made of loose segments (default: inside the source folder)")
+    s_rec.add_argument("--keep-temp", action="store_true", help="keep that work folder (the merged stream) after a successful recovery; the source parts are never touched")
+    s_rec.add_argument("--no-subtitles", action="store_true", help="do not put the subtitles found in the parts into the MP4")
+    s_rec.add_argument("--subtitle-format", choices=("tx3g", "stpp", "both"), default="tx3g", help="how the subtitles of loose segments are stored (see dash-capture)")
+    s_rec.add_argument("--subtitle-sidecar", action="store_true", help="also write the subtitles as <video>.<lang>.srt")
     s_rec.add_argument("--overwrite", action="store_true")
     tool_flags(s_rec)
     machine_flags(s_rec)
