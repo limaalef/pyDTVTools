@@ -6977,7 +6977,19 @@ def check_audio_sync(ff, out, n_rendered, expected, tol=0.05):
     return rows, bad
 
 
-def build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src_audio, items=(), offset=0.0, keep_original=True, target=None, probe=False):
+def video_duration(path):
+    """Seconds of the video track of an MP4/MOV from its own tables (the container duration also counts a longer audio). None otherwise."""
+    try:
+        vt = next((t for t in mp4_tables(str(path)) if t.get("handler") == "vide" and t.get("dts")), None)
+        if vt is None:
+            return None
+        v0 = min(mp4_present(vt, k) for k in range(min(len(vt["dts"]), 64)))
+        return max(0.0, vt.get("dts_end", vt["dts"][-1]) / vt["ts"] - max(v0, 0.0))
+    except Exception:
+        return None
+
+
+def build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src_audio, items=(), offset=0.0, keep_original=True, target=None, probe=False, v_dur=None):
     enc = getattr(a, "encoder", "x265")
     extra = enc_extra(a)
     cmd = [ff, "-hide_banner", "-y", "-nostdin", "-nostats", "-progress", "pipe:1", "-i", str(src)]
@@ -6987,6 +6999,8 @@ def build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src_audio, item
         if offset > 0:
             cmd += ["-itsoffset", f"{offset:.3f}"]
         # REMOVIDO: a lógica de offset negativo, que antes usava ["-ss", f"{-offset:.3f}"]
+        if v_dur:                                                      # the rendered audio ends with the video, not after it
+            cmd += ["-t", f"{max(0.1, v_dur - max(offset, 0.0)):.3f}"]
         cmd += ["-i", it["path"]]
     cmd += ["-map", "0:v:0"]
     titles = []
@@ -7149,7 +7163,10 @@ def cmd_transcode(a):
                 note("Este ffmpeg/contêiner não consegue guardar a trilha MPEG-H original: ela não será incluída.")
                 keep = False
         step("encode", "running", out.name)
-        cmd = build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src, items, offset, keep, target=None if a.dry_run else part)
+        v_dur = video_duration(src)
+        if a.limit and v_dur:
+            v_dur = min(v_dur, float(a.limit))
+        cmd = build_transcode_cmd(ff, src, out, a, hdr, size, use_lcevc, n_src, items, offset, keep, target=None if a.dry_run else part, v_dur=v_dur)
         if a.dry_run:
             say(subprocess.list2cmdline(cmd))
             succeeded = True

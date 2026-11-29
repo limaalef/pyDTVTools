@@ -95,3 +95,13 @@ def test_hidden_preroll_is_replaced_by_a_plain_delay(media, tmp_path):
         pytest.fail("pré-roll não corrigido")
     assert d.mp4_audio_offset(str(out)) >= -0.02
     assert d.fix_audio_preroll(str(out)) is None        # idempotent
+
+
+def test_rendered_audio_is_cut_at_the_end_of_the_video():
+    import argparse
+    a = argparse.Namespace(encoder="x265", audio="render", limit=0, container="mkv", max_bitrate=0, crf=None, preset=None,
+                           encoder_params="", x265_params="", nvenc_params="", normalize="off")
+    items = [{"path": "/t/a0.ac3", "title": "P0"}]
+    c = d.build_transcode_cmd("ffmpeg", "/t/in.mp4", Path("/t/out.mkv"), a, dict(d.DEFAULT_HDR10), None, False, 0, items, 0.5, False,
+                              target=Path("/t/o"), v_dur=20.0)
+    assert c[c.index("-t") + 1] == "19.500" and c.index("-t") < c.index("-i", c.index("-itsoffset"))
