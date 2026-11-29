@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # arquivo -> marcadores que PRECISAM existir nele (se sumirem, a build falha em vez de publicar o recurso por engano)
 REQUIRED = {
-    "gui/dtv_gui.py": ["", "-2"],
+    "gui/dtv_gui.py": ["", "-2", "-3"],
     #"dtv_tools.py": [""],
 }
 REMOVE_FILES = ["gui/icons/adb.svg"]

@@ -278,13 +278,14 @@ class TsPage(Page):
         gl.addWidget(muted_label("Se vários arquivos forem selecionados, serão processados em sequência. Arraste arquivos para a lista."))
         lay.addWidget(g)
 
-        g, f = self.group("Saída")
-        self.chk_single = QCheckBox("Single-track (VVC com LCEVC embutido no padrão SEI T.35)")
-        self.chk_dual = QCheckBox("Dual-track  (VVC e LCEVC em trilhas separadas)")
+        g_fmt, f_fmt = self.group("Formato", 60)
+        self.chk_single = QCheckBox("Single-track (VVC com LCEVC embutido, SEI T.35)")
+        self.chk_dual = QCheckBox("Dual-track (VVC e LCEVC em trilhas separadas)")
         self.chk_single.setChecked(True)
         self.chk_dual.setChecked(False)
-        f.addRow("Gerar", self.chk_single)
-        f.addRow("", self.chk_dual)
+        f_fmt.addRow("", self.chk_single)
+        f_fmt.addRow("", self.chk_dual)
+        g, f = self.group("Saída", 110)
         self.outdir = FileEdit("dir", placeholder="Mesma pasta do arquivo de entrada", key="ts_out")
         f.addRow("Pasta de saída", self.outdir)
         self.name = QLineEdit()
@@ -292,16 +293,18 @@ class TsPage(Page):
         f.addRow("Nome base", self.name)
         self.overwrite = QCheckBox("Substituir arquivos existentes")
         f.addRow("", self.overwrite)
-        lay.addWidget(g)
+        pair = QHBoxLayout()                                           # Formato e Saída lado a lado, como na captura DASH
+        pair.setSpacing(16)
+        pair.addWidget(g_fmt, 2)
+        pair.addWidget(g, 3)
+        lay.addLayout(pair)
         self.files.changed.connect(lambda: self.name.setEnabled(len(self.files.values()) <= 1))
 
-        adv = Collapsible("Avançado: programa, PIDs e frame rate")
-        row = QHBoxLayout()
+        adv = Collapsible("Avançado: programa, PIDs e frame rate", flat=True)
+        self.adv = adv
         self.inspect_btn = QPushButton("Inspecionar PIDs do 1º arquivo")
         self.inspect_btn.clicked.connect(self.inspect)
-        row.addWidget(self.inspect_btn)
-        row.addStretch(1)
-        adv.content.addLayout(row)
+        self.secondary(self.inspect_btn)                               # ação secundária na barra inferior
         self.table = QTableWidget(0, 4)
         self.table.setHorizontalHeaderLabels(["PID", "stream_type", "Provável", "Papel"])
         self.table.verticalHeader().setVisible(False)
@@ -320,9 +323,17 @@ class TsPage(Page):
         f2.addRow("Tamanho da trilha lvc1", self.lcevc_size)
         adv.content.addLayout(f2)
         lay.addWidget(adv)
+        for w_ in (self.program, self.fps):
+            w_.valueChanged.connect(self._adv_summary)
+        self.lcevc_size.textChanged.connect(self._adv_summary)
+        self._adv_summary()
         self.primary("Converter", lambda: self.run_built(self.build_jobs))
-        self.action_buttons.append(self.inspect_btn)
         self._inspect_lines: list = []
+
+    def _adv_summary(self, *_):
+        prog = f"programa {self.program.value()}" if self.program.value() else "programa automático"
+        fps = f"{self.fps.value():.3f} fps".replace(".", ",") if self.fps.value() else "frame rate medido"
+        self.adv.set_summary(f"{prog} · {fps} · lvc1 {self.lcevc_size.text().strip() or '—'}")
 
     def _role_args(self) -> list:
         a = []
@@ -687,13 +698,13 @@ class AudioPage(Page):
         self.input = FileEdit("open", VIDEO_FILTER + ";;Transport stream (*.ts *.mts *.m2ts)", "MP4 com áudio MPEG-H (mhm1)", key="audio_in")
         self.layout_cb = native_combo()
         self.compat = QCheckBox("Modo de compatibilidade: renderizar 5.1.4 como 5.1")
-        f.addRow("Entrada", self.input)
-        f.addRow("Layout nativo", self.layout_cb)
-        f.addRow("", self.compat)
         self.scan_btn = QPushButton("Analisar áudio")
         self.scan_btn.clicked.connect(self.scan)
         self.action_buttons.append(self.scan_btn)
-        f.addRow("", left(self.scan_btn))
+        self.input.add_button(self.scan_btn)                          # "Analisar áudio" na própria linha do arquivo
+        f.addRow("Entrada", self.input)
+        f.addRow("Layout nativo", self.layout_cb)
+        f.addRow("", self.compat)
         lay.addWidget(g)
         self.input.changed.connect(self._input_changed)
 
@@ -1299,8 +1310,8 @@ class TranscodePage(Page):
         self._encoder_changed()                                      # agora que o campo existe: dica com a referência do codec
         grid = QHBoxLayout()                                         # duas colunas de campos lado a lado
         grid.setSpacing(24)
-        for rows in ((("Codificador", self.encoder), ("Limite de bitrate", self.maxrate), ("Contêiner", self.container)),
-                     ((self.crf_lb, self.crf), ("Velocidade (preset)", self.preset), ("Tamanho de saída", self.size))):
+        for rows in ((("Codificador", self.encoder), ("Velocidade (preset)", self.preset), ("Contêiner", self.container)),
+                     ((self.crf_lb, self.crf), ("Limite de bitrate", self.maxrate), ("Tamanho de saída", self.size))):
             col = QFormLayout(label_w=118)
             for lb, fld in rows:
                 col.addRow(lb, fld)
@@ -1308,7 +1319,7 @@ class TranscodePage(Page):
         fv.addRow(grid)
         fv.addRow("Codificar apenas os primeiros", self.limit)
         fv.addRow("", self.nolcevc)
-        self.nosubs = QCheckBox("Remover as legendas da origem (por padrão elas são copiadas para o MP4)")
+        self.nosubs = QCheckBox("Remover as legendas da origem")
         self.nosubs.setToolTip("O ffmpeg não grava legenda TTML (stpp) em MP4; a cópia é feita depois da codificação, com o MP4Box. Em MKV a legenda não é copiada.")
         fv.addRow("", self.nosubs)
         self.tc_sub_fmt = QComboBox()
@@ -1316,7 +1327,7 @@ class TranscodePage(Page):
         self.tc_sub_fmt.addItem("stpp (TTML original: só players DASH)", "stpp")
         self.tc_sub_fmt.addItem("Ambos", "both")
         self.tc_sub_fmt.setToolTip("O TTML (stpp) dentro do MP4 quase nenhum player lê. O tx3g (mov_text) é lido pelo ffmpeg, VLC, mpv, QuickTime, a maioria das TVs e Plex/Jellyfin/Emby; perde só posição e cor.")
-        self.tc_sub_srt = QCheckBox("Salvar também um arquivo .srt ao lado do vídeo")
+        self.tc_sub_srt = QCheckBox("Salvar também um arquivo .srt")
         fv.addRow("Legenda TTML da origem", self.tc_sub_fmt)
         fv.addRow("", self.tc_sub_srt)
         self.nosubs.toggled.connect(lambda on: (self.tc_sub_fmt.setEnabled(not on), self.tc_sub_srt.setEnabled(not on)))
@@ -2415,7 +2426,7 @@ class ToolsPage(Page):
             dl = QPushButton("Baixar…")
             dl.setToolTip("Baixa o programa, confere o SHA-256 e já define o caminho (os instaladores não vêm junto da release)")
             dl.clicked.connect(lambda _=False, k=key: self.fetch(k))
-            gl.addWidget(dl, 0, 2, Qt.AlignmentFlag.AlignTop)
+            fe.add_button(dl)                                         # "Baixar…" alinhado ao "Procurar…", na linha do caminho
             self.action_buttons.append(dl)
             gl.addWidget(fe, 1, 0, 1, 2)
             gl.addWidget(muted_label("Necessário para: " + self.NEEDED[key]), 2, 0, 1, 2)
@@ -2439,7 +2450,9 @@ class ToolsPage(Page):
         self.cache.changed.connect(lambda t: QSettings().setValue("paths/cache", t))
         f.addRow("Arquivos temporários", self.tmpdir)
         f.addRow("Cache do áudio MPEG-H", self.cache)
+        # BUILD-REMOVE-START-3
         f.addRow("Programas embutidos", muted_label(str(bundled_tools_dir())))
+        # BUILD-REMOVE-END-3
         lay.addWidget(g)
         self._load_overrides()
         for r in self.rows.values():       # o que está escrito na tela vale já, sem depender de "Salvar"

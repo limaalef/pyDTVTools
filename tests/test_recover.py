@@ -147,3 +147,10 @@ def test_recover_does_not_overwrite_an_existing_mp4(tmp_path, fake_mp4box):
     res = next(e for e in ev if e.get("type") == "result")
     assert r.returncode == 0 and res["out"].endswith("capture_20261128_000302 (1).mp4")
     assert (tmp_path / "capture_20261128_000302.mp4").read_bytes() == b"meu arquivo"
+
+
+def test_both_layouts_are_registered_and_an_unrelated_folder_lists_them(tmp_path):
+    assert [x[0] for x in d.RECOVER_LAYOUTS] == ["dash-capture", "dash-parts"]
+    (tmp_path / "Parte 1").mkdir()                       # partes sem segmentos nem MPD: não é uma gravação
+    with pytest.raises(d.Fail, match="particionadas"):
+        d.recover_probe(tmp_path)

@@ -154,7 +154,7 @@ fe = tp.findChildren(G.FileEdit)[0]
 dlb = [b for b in tp.findChildren(G.QPushButton) if b.text().startswith("Baixar")]
 card = fe.parentWidget().layout()
 gl0 = fe.parentWidget().findChild(G.QGridLayout)
-check("ferramentas: 'Baixar…' fica na linha do status, na coluna ao lado, fora do campo", dlb and all(fe.layout().indexOf(b) < 0 for b in dlb) and gl0.getItemPosition(gl0.indexOf(dlb[0])) [:2] == (0, 2))
+check("ferramentas: 'Baixar…' fica na linha do caminho, depois do 'Procurar…'", dlb and all(fe.layout().indexOf(b) > fe.layout().indexOf(fe.btn) >= 0 for b in dlb[:1]))
 import dtv_gui_dash as DG
 b = DG.LiveBadge(); b.set_state("live", "AO VIVO")
 check("captura DASH: selo sem animação e em texto simples", not hasattr(b, "_t") and b._text == "Ao vivo")
