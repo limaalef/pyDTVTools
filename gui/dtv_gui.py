@@ -13,7 +13,7 @@ import os
 import sys
 
 APP_NAME = "DTV Tools"
-APP_VERSION = "1.5.1"
+APP_VERSION = "1.5.2"
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--cli":
@@ -1343,7 +1343,7 @@ class TranscodePage(Page):
         fv.addRow(adv)
         lay.addWidget(gv)
 
-        ga, fa = self.group("Áudio")
+        ga, fa = self.group("Áudio", 118)
         self.audio_mode = QComboBox()
         for t, v in (("Renderizar presets como faixas separadas", "render"), ("Manter só a faixa MPEG-H original (cópia)", "copy"), ("Sem áudio", "none")):
             self.audio_mode.addItem(t, v)
@@ -1358,15 +1358,22 @@ class TranscodePage(Page):
         self.compat = QCheckBox("Modo de compatibilidade: renderizar 5.1.4 como 5.1")
         fa.addRow("Modo", self.audio_mode)
         self.render_box = QWidget()
-        rf = QFormLayout(self.render_box)
+        rf = QFormLayout(self.render_box, label_w=118)
         rf.setContentsMargins(0, 0, 0, 0)
-        rf.addRow("", self.keep_orig)
-        rf.addRow("Formato", self.afmt)
-        rf.addRow("Atraso (auto ou ms)", self.adelay)
         self.norm = NormalizeRow()
-        rf.addRow("Normalizar volume", self.norm)
-        rf.addRow("Layout nativo", self.layout_cb)
+        def acols(*cols):                                            # colunas lado a lado, como em Vídeo
+            g = QHBoxLayout()
+            g.setSpacing(24)
+            for rows in cols:
+                col = QFormLayout(label_w=118)
+                for lb, fld in rows:
+                    col.addRow(lb, fld)
+                g.addLayout(col, 1)
+            return g
+        rf.addRow(acols((("Layout nativo", self.layout_cb),), (("Formato", self.afmt),)))
         rf.addRow("", self.compat)
+        rf.addRow(acols((("Atraso (ms)", self.adelay),), (("Normalizar volume", self.norm),)))
+        rf.addRow("", self.keep_orig)
         self.scan_btn = QPushButton("Analisar áudio do 1º arquivo")
         self.scan_btn.clicked.connect(self.scan)
         self.action_buttons.append(self.scan_btn)

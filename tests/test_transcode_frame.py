@@ -16,7 +16,7 @@ pytestmark = pytest.mark.filterwarnings("ignore")
 
 
 def test_version():
-    assert d.__version__ == "1.5.1"
+    assert d.__version__ == "1.5.2"
 
 
 def test_every_option_has_help():

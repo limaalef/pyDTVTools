@@ -222,6 +222,20 @@ def test_missing_adb_explains_where_to_get_it(tmp_path):
     assert r.returncode != 0 and "platform-tools" in r.stdout + r.stderr
 
 
+# ───────── presente na compilação ─────────
+def test_build_keeps_the_adb_feature():
+    sys.path.insert(0, str(ROOT / "gui" / "packaging"))
+    import prebuild
+    core = (ROOT / "dtv_tools.py").read_text(encoding="utf-8")
+    gui = (ROOT / "gui" / "dtv_gui.py").read_text(encoding="utf-8")
+    assert "BUILD-REMOVE-ADB" not in core and "BUILD-REMOVE-3" not in gui and "BUILD-REMOVE-START-4" not in gui
+    assert "dtv_tools.py" not in prebuild.REQUIRED and "gui/icons/adb.svg" not in prebuild.REMOVE_FILES
+    out = prebuild.strip(gui, prebuild.REQUIRED["gui/dtv_gui.py"])
+    ast.parse(out)
+    assert "AdbPage" in out and 'add("adb", AdbPage)' in out
+    assert "adb-access" in prebuild.strip(core) and (ROOT / "gui" / "icons" / "adb.svg").exists()
+
+
 @posix
 def test_local_port_is_the_output_port(env):
     """--local-port: o endereço entregue e o redirecionamento usam a porta escolhida neste computador; a do aparelho não muda."""

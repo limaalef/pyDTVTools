@@ -12,7 +12,7 @@ REQUIRED = {
     "gui/dtv_gui.py": ["", "-2", "-3"],
     #"dtv_tools.py": [""],
 }
-REMOVE_FILES = ["gui/icons/adb.svg"]
+REMOVE_FILES = []                                    # o Acesso via ADB entra na compilação: nada a apagar
 
 _BLOCK = re.compile(r"^[ \t]*# BUILD-REMOVE-START(?P<n>(?:-\w+)?)(?![-\w])[^\n]*\n.*?^[ \t]*# BUILD-REMOVE-END(?P=n)(?![-\w])[^\n]*\n?", re.S | re.M)
 

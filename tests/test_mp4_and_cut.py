@@ -1,4 +1,5 @@
 import json
+import shutil
 import subprocess
 
 import pytest
@@ -99,3 +100,48 @@ def test_cut_validations_and_odd_names(sample_mp4, tmp_path):
     rc, text, ev = run_cli("mp4-cut", odd, "-s", "2", "-e", "6", "--progress-json")
     assert rc == 0, text
     assert [e for e in ev if e["type"] == "result"][0]["outputs"][0]["size"] > 0
+
+
+# ── corte com margem de áudio ──
+def test_plan_audio_margin():
+    import dtv_tools as T
+    cands = [0, 40, 80, 120]
+    assert T.plan_audio_margin(cands, 83, 110, 200) == (80, 120)
+    assert T.plan_audio_margin(cands, 0, 30, 200) == (0, 40)           # sem ponto antes: fica o próprio início
+    assert T.plan_audio_margin(cands, 85, 150, 200) == (80, 150)       # sem ponto depois: fica o próprio fim
+
+
+@pytest.mark.skipif(not (shutil.which("MP4Box") and shutil.which("ffmpeg")), reason="precisa de MP4Box e ffmpeg")
+def test_audio_margin_hidden_by_edit_list(tmp_path, monkeypatch):
+    import subprocess
+    import dtv_tools as T
+    src = tmp_path / "src.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=25", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+                    "-t", "20", "-c:v", "libx264", "-g", "50", "-keyint_min", "50", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-c:a", "aac", str(src)], check=True)
+    monkeypatch.setattr(T, "audio_margin_candidates", lambda path, tr, lo, hi: [k for k in range(max(0, lo), hi + 1) if k % 40 == 0])
+    _, total, _, _, _ = T.cut_timeline(str(src))
+    narrow, wide = tmp_path / "n.mp4", tmp_path / "w.mp4"
+    ok, _ = T.cut_segment("MP4Box", src, narrow, 6.0, 12.0, total)
+    assert ok
+    shutil.copy(narrow, wide)
+    lines = T.apply_audio_margin("MP4Box", str(src), str(wide), 6.0)
+    assert any("margem de" in x for x in lines), lines
+    tn = next(t for t in T.mp4_tables(str(narrow)) if t["handler"] == "soun")
+    tw = next(t for t in T.mp4_tables(str(wide)) if t["handler"] == "soun")
+    assert len(tw["sizes"]) > len(tn["sizes"])                         # amostras extras gravadas
+    k = next(i for i in range(len(tw["sizes"])) if tw["sizes"][i:i + 6] == tn["sizes"][:6])
+    assert abs(T.mp4_present(tw, k) - T.mp4_present(tn, 0)) < 0.002    # a amostra original continua tocando no mesmo instante
+    vw = next(t for t in T.mp4_tables(str(wide)) if t["handler"] == "vide")
+    assert abs(sum(e["seg"] for e in tw["elst"]) / tw["mvts"] - sum(e["seg"] for e in vw["elst"]) / vw["mvts"]) < 0.01   # o áudio termina com o vídeo
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="precisa do ffmpeg")
+def test_encode_audio_keeps_the_playable_span(tmp_path):
+    import subprocess
+    import dtv_tools as T
+    wav = tmp_path / "a.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "10", str(wav)], check=True)
+    out = tmp_path / "a.m4a"
+    T.encode_audio("ffmpeg", wav, out, "aac", None, 8.0, trim_s=2.0)     # dur = trecho que toca; o início aparado não faz parte dele
+    d = T.media_duration("ffmpeg", out)
+    assert 7.9 <= d <= 8.1, d

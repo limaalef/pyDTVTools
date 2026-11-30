@@ -208,6 +208,7 @@ python dtv_tools.py mp4-cut ENTRADA.mp4 --list-idr
 | `--list-idr` | Só lista os pontos de corte; não grava nada |
 | `-o`, `--output` | Arquivo de saída. Com vários cortes, `_01`, `_02`... é acrescentado ao nome |
 | `--no-av-fix` | Só mede o sincronismo após o corte; não reescreve a edit list |
+| `--no-audio-margin` | Corta o áudio como antes. Por padrão ele ganha um ponto de sincronismo MPEG-H antes e outro depois do corte, escondidos pela edit list (para a recodificação não perder pedaço); em players o início pode ficar parado |
 | `--overwrite` | Substitui as saídas existentes |
  
 Um corte só pode começar em um IDR, portanto o início real é o IDR escolhido por `--snap`, e o fim também é um IDR (ou o fim do arquivo com `--end-snap eof`).

@@ -41,7 +41,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.5.1"
+__version__ = "1.5.2"
 PROTOCOL_VERSION = 2
 # What a controlling program (the GUI) may rely on; listed by `describe`, `doctor` and the `hello` event.
 FEATURES = ("json", "control", "begin", "stage-progress", "describe", "log-events", "isolation", "update-check", "dash-live", "preview", "frame-preview", "fetch-tool", "recover")
@@ -4048,7 +4048,7 @@ def encode_audio(ffmpeg, wav_path, out_path, fmt_key, br, dur, cut_warn=False, o
     if af:
         cmd += ["-af", ",".join(af)]
         
-    out_dur = max(0.1, dur - trim_s) if dur else None
+    out_dur = max(0.1, dur) if dur else None                          # dur is the playable span (edit list): the trimmed start is not in it
     if out_dur and cut_warn:
         cmd += ["-t", f"{out_dur:.3f}"]
     elif out_dur:
@@ -4759,7 +4759,7 @@ def av_measure(src_mp4, out_mp4, t_in=None, src_tables=None):
                 continue
             drift = mp4_present(ot, 0) - (mp4_present(st, i0) - t_ref)
             _, mt_o, ent = mp4_edit_info(ot)
-            r.update(drift_ms=drift * 1000.0, ent=ent, mt=mt_o)
+            r.update(drift_ms=drift * 1000.0, ent=ent, mt=mt_o, i0=i0)
             rel.append(r)
     return rel, info
 
@@ -4844,6 +4844,131 @@ def av_check_ex(src_mp4, out_mp4, t_in, expected_frame, fix=True, src_tables=Non
         for ln in lines:
             say(f"[A/V] {ln}")
     return {"lines": lines, "fixed": fixed, "status": status}
+
+
+# ── corte com margem de áudio (opcional): o áudio ganha um ponto de sincronismo antes e outro depois, escondidos pela lista de edição ──
+MARGIN_WINDOW = 600           # amostras de áudio examinadas de cada lado (~13 s de áudio de 1024 amostras a 48 kHz)
+
+
+def audio_margin_candidates(path, tr, lo, hi):
+    """Índices em [lo, hi] por onde o decoder consegue começar: MPEG-H com a configuração no fluxo (pacote MHAS 1); sem isso, com o
+    pacote de sincronismo (6); sem isso, a tabela de amostras de sincronismo; sem tabela, qualquer amostra (AAC e afins)."""
+    if tr.get("fourcc") in ("mhm1", "mhm2"):
+        offs = mp4_sample_offsets(tr)
+        found = {1: [], 6: []}
+        with open(path, "rb") as f:
+            for k in range(max(0, lo), min(hi, len(offs) - 1) + 1):
+                f.seek(offs[k])
+                try:
+                    kinds = {p for p, _, _ in mhas_packets(f.read(tr["sizes"][k]))}
+                except Exception:
+                    continue
+                for p in (1, 6):
+                    if p in kinds:
+                        found[p].append(k)
+        for p in (1, 6):
+            if found[p]:
+                return found[p]
+    if tr.get("sync"):
+        return [k for k in tr["sync"] if lo <= k <= hi]
+    return list(range(max(0, lo), hi + 1))
+
+
+def plan_audio_margin(cands, i0, i1, n_total):
+    """(j0, j1): último ponto de sincronismo antes do início do corte e primeiro depois do fim (o próprio início/fim se não houver)."""
+    before = [k for k in cands if k < i0]
+    after = [k for k in cands if k > i1]
+    return (before[-1] if before else i0), (after[0] if after else min(n_total - 1, i1))
+
+
+def _elst_seg_patch(path, ent, seg_ticks):
+    """Troca a duração (em unidades do filme) de uma entrada da lista de edição, no próprio arquivo."""
+    with open(path, "r+b") as f:
+        f.seek(ent["off"] - ent["sz"])
+        f.write(struct.pack(">Q" if ent["sz"] == 8 else ">I", int(seg_ticks)))
+
+
+def apply_audio_margin(mp4box, src, out, t_in, src_tables=None):
+    """
+    Dá à(s) trilha(s) de áudio de um corte (feito com mp4box -splitx) a margem de um ponto de sincronismo antes e outro depois, sem mudar
+    o que toca: as amostras extras ficam fora da lista de edição (início e fim). Quem lê as amostras (mpeghDecoder) recebe o áudio com
+    contexto completo e depois apara no tamanho do vídeo. Devolve a lista de linhas para o relatório.
+    """
+    src, out = str(src), str(out)
+    src_t = src_tables or mp4_tables(src)
+    rel, _ = av_measure(src, out, t_in, src_t)
+    lines = []
+    for r in rel:
+        if r.get("handler") != "soun":
+            continue
+        tag = f"áudio {r['id']}"
+        if r.get("i0") is None or r.get("amb"):
+            lines.append(f"{tag}: margem não aplicada (não casei o áudio do corte com a origem)")
+            continue
+        st = next((t for t in src_t if t["id"] == r["id"]), None)
+        ot = next((t for t in mp4_tables(out) if t["id"] == r["id"]), None)
+        if st is None or ot is None:
+            continue
+        i0, n_out = r["i0"], len(ot["sizes"])
+        i1 = i0 + n_out - 1
+        cands = audio_margin_candidates(src, st, i0 - MARGIN_WINDOW, i1 + MARGIN_WINDOW)
+        j0, j1 = plan_audio_margin(cands, i0, i1, len(st["sizes"]))
+        if (j0, j1) == (i0, i1):
+            lines.append(f"{tag}: sem ponto de sincronismo extra para usar como margem")
+            continue
+        ts, dts = st["ts"], st["dts"]
+        dur0 = (dts[j0 + 1] - dts[j0]) / ts if j0 + 1 < len(dts) else 0.02
+        dur1 = (dts[j1 + 1] - dts[j1]) / ts if j1 + 1 < len(dts) else dur0
+        tA, tB = mp4_present(st, j0) + 0.1 * dur0, mp4_present(st, j1) + 0.6 * dur1
+        new = out + ".margin"
+        with MP4BoxJob(src) as box:
+            i_src, i_out, o_new = box.inp(src), box.inp(out), box.out(new)
+            tail = lambda f, t: None
+            box.run([mp4box, "-add", f"{i_src}#{r['id']}", "-new", "wide_a.mp4"], f"{tag}: extração", tail)
+            box.run([mp4box, "-splitx", f"{tA:.4f}:{tB:.4f}", "wide_a.mp4", "-out", "wide_b.mp4"], f"{tag}: trecho largo", tail)
+            wt = next((t for t in mp4_tables(str(box.dir / "wide_b.mp4")) if t["handler"] == "soun"), None)
+            if wt is None or not wt["sizes"]:
+                lines.append(f"{tag}: margem não aplicada (o trecho largo saiu vazio)")
+                continue
+            k0 = next((k for k in range(max(0, j0 - 4), j0 + 5) if st["sizes"][k:k + 6] == wt["sizes"][:6]), None)
+            if k0 is None or k0 + len(wt["sizes"]) - 1 < j1 or k0 > j0:
+                lines.append(f"{tag}: margem não aplicada (o trecho largo não cobre os pontos de sincronismo)")
+                continue
+            want0 = mp4_present(ot, 0) - (dts[i0] - dts[k0]) / ts           # onde a 1ª amostra do trecho largo deve tocar
+            box.run([mp4box, "-rem", str(r["id"]), i_out, "-out", "no_audio.mp4"], f"{tag}: troca", tail)
+            box.run([mp4box, "-add", f"wide_b.mp4#audio:delay={round(want0 * 1000)}", "no_audio.mp4", "-out", o_new], f"{tag}: montagem", tail)
+        try:
+            nt = next((t for t in mp4_tables(new) if t["handler"] == "soun" and len(t["sizes"]) == len(wt["sizes"])), None)
+            vt = next((t for t in mp4_tables(new) if t["handler"] == "vide"), None)
+            if nt is None or vt is None:
+                raise ValueError("trilhas não encontradas na saída")
+            _, _, ent = mp4_edit_info(nt)
+            err = mp4_present(nt, 0) - want0
+            if ent is not None and abs(err) * 1000 >= 0.5:               # acerta o início pela lista de edição (como o av_fix)
+                new_mt = ent["mt"] + int(round(err * nt["ts"]))
+                if new_mt >= 0:
+                    with open(new, "r+b") as f:
+                        f.seek(ent["off"])
+                        f.write(struct.pack(">q" if ent["sz"] == 8 else ">i", new_mt))
+                    nt = next(t for t in mp4_tables(new) if t["handler"] == "soun" and len(t["sizes"]) == len(wt["sizes"]))
+                    _, _, ent = mp4_edit_info(nt)
+            err = mp4_present(nt, 0) - want0
+            if abs(err) > 0.002:
+                raise ValueError(f"início do áudio {err * 1000:+.1f} ms fora do esperado")
+            if vt["elst"]:                                               # o que toca do vídeo: a lista de edição manda
+                v_end = sum(e_["seg"] for e_ in vt["elst"]) / vt["mvts"]
+            else:
+                v_end = vt["dts_end"] / vt["ts"] - min(mp4_present(vt, k) for k in range(min(len(vt["dts"]), 64)))
+            empty, _, ent = mp4_edit_info(nt)
+            if ent is not None:                                          # o fim do áudio acompanha o do vídeo (o resto fica escondido)
+                _elst_seg_patch(new, ent, max(0.0, v_end - empty) * nt["mvts"])
+            os.replace(new, out)
+        except Exception as e:
+            Path(new).unlink(missing_ok=True)
+            lines.append(f"{tag}: margem não aplicada ({type(e).__name__}: {e}); o corte ficou como estava")
+            continue
+        lines.append(f"{tag}: margem de {(dts[i0] - dts[j0]) / ts:.2f} s antes e {(dts[j1] - dts[i1]) / ts:.2f} s depois (escondida pela lista de edição)")
+    return lines
 
 
 def cmd_mp4_cut(a):
@@ -4943,7 +5068,12 @@ def cmd_mp4_cut(a):
         idx = next(k for k, o in enumerate(outs) if str(o) == m["path"])
         lines, _ = av_check(str(src), m["path"], cuts[idx][0], cuts[idx][2], fix=not a.no_av_fix, src_tables=src_tables)
         sync_lines += [f"#{idx + 1}: {x}" for x in lines]
-        if not a.no_av_fix:
+        if getattr(a, "audio_margin", True) and not a.no_av_fix:
+            try:
+                sync_lines += [f"#{idx + 1}: {x}" for x in apply_audio_margin(mp4box, src, m["path"], cuts[idx][0], src_tables)]
+            except Exception as e_:
+                note(f"#{idx + 1}: não consegui aplicar a margem de áudio ({type(e_).__name__}: {e_}).")
+        elif not a.no_av_fix:
             try:
                 pre = fix_audio_preroll(m["path"])
                 if pre:
@@ -4954,6 +5084,9 @@ def cmd_mp4_cut(a):
         progress("sync", (i + 1) / len(made), force=True)
     step("sync", "done")
 
+    if getattr(a, "audio_margin", True) and not a.no_av_fix:
+        note("Corte com margem de áudio: o arquivo serve para a recodificação. Em players o início pode ficar parado enquanto o áudio "
+             "escondido (margem antes do vídeo) não termina; para assistir direto, corte com --no-audio-margin.")
     rows = [["Cortes", f"{len(made)}/{len(cuts)}"], ["Tamanho total", human(sum(m["size"] for m in made))]]
     ev(type="result", out=made[0]["path"], outputs=made, notes=NOTES, rows=rows, sync=sync_lines)
     if fails:
@@ -8758,7 +8891,6 @@ def find_programs_name(filename, keys):
     return any(low.startswith(n.lower()) for k in keys for n in TOOL_DEFS[k]["names"])
 
 
-# BUILD-REMOVE-START-ADB
 # ──────────────────────────── Acesso via ADB (fora das compilações) ────────────────────────────
 ADB_API_PORT = 44642
 PLATFORM_TOOLS_URL = "https://developer.android.com/tools/releases/platform-tools"
@@ -9068,7 +9200,6 @@ def cmd_adb_access(a):
     rows = [["Aparelho", serial], ["Mídia no aparelho", state["media"] or "—"], ["Endereço local", state["local_url"] or "—"]]
     ev(type="result", out=state["local_url"], outputs=[], notes=NOTES, rows=rows, adb={k: state[k] for k in ("serial", "media", "local_url", "media_port", "local_port")})
     return 0
-# BUILD-REMOVE-END-ADB
 
 
 def cmd_sdr(a):
@@ -9229,6 +9360,10 @@ def build_parser():
     s_cut.add_argument("--snap", choices=("nearest", "prev", "next"), default="nearest", help="which IDR to use for the start (and the end unless --end-snap)")
     s_cut.add_argument("--end-snap", choices=("nearest", "prev", "next", "eof"), default="", help="which point to use for the end")
     s_cut.add_argument("--list-idr", action="store_true", help="only list the cut points (result.scan.idr)")
+    s_cut.add_argument("--no-audio-margin", dest="audio_margin", action="store_false", default=True,
+                       help="do not give the audio the extra sync point before and after the cut (default: it gets one, hidden by the edit list, so a "
+                            "later transcode decodes with full context and trims the audio to the video; players may sit on the first frame while "
+                            "the hidden pre-roll lasts)")
     s_cut.add_argument("--no-av-fix", "--sem-ajuste-av", dest="no_av_fix", action="store_true",
                        help="only measure the A/V sync after the cut, do not fix the output edit list")
     s_cut.add_argument("--overwrite", action="store_true")
@@ -9460,7 +9595,6 @@ def build_parser():
     s_ft.add_argument("--no-color", action="store_true")
     s_ft.add_argument("--ascii", action="store_true")
 
-    # BUILD-REMOVE-START-ADB
     s_adb = sub.add_parser("adb-access", help="connect to a TV 3.0 receiver by adb, forward its media port and report the stream address (source only)")
     s_adb.add_argument("device", help="IP (or IP:port) of the device, or the adb serial of a USB one")
     s_adb.add_argument("--adb", default="", metavar="PATH", help="adb executable (default: PATH, Android SDK or ./platform-tools)")
@@ -9478,7 +9612,6 @@ def build_parser():
     s_adb.add_argument("-v", "--verbose", action="store_true")
     s_adb.add_argument("--no-color", action="store_true")
     s_adb.add_argument("--ascii", action="store_true")
-    # BUILD-REMOVE-END-ADB
 
     s_desc = sub.add_parser("describe", help="print the capabilities of this script as JSON (commands, options, tools, formats, layouts)")
     s_desc.add_argument("--no-color", action="store_true", help=argparse.SUPPRESS)
@@ -9783,9 +9916,7 @@ def main(argv=None):
                 "mp4-cut": cmd_mp4_cut, "dash-capture": cmd_dash_capture, "doctor": cmd_doctor, "check-update": cmd_check_update,
                 "transcode": cmd_transcode, "frame": cmd_frame, "sdr": cmd_sdr,
                 "preview": cmd_preview, "frame-preview": cmd_frame_preview, "recover": cmd_recover, "play": cmd_play, "fetch-tool": cmd_fetch_tool, "dash-info": cmd_dash_info}
-    # BUILD-REMOVE-START-ADB
     handlers["adb-access"] = cmd_adb_access
-    # BUILD-REMOVE-END-ADB
     try:
         return handlers[args.cmd](args) or 0
     except KeyboardInterrupt:
