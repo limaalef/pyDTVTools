@@ -13,7 +13,7 @@ import os
 import sys
 
 APP_NAME = "DTV Tools"
-APP_VERSION = "1.5.2"
+APP_VERSION = "1.5.3"
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--cli":
@@ -108,7 +108,7 @@ TMPDIR_CMDS = {"ts-tv3", "mpegh-scan", "mpegh-audio", "transcode", "frame", "das
 CACHE_CMDS = {"mpegh-scan", "mpegh-audio", "transcode"}
 NATIVE_LAYOUTS = [("Detectar do stream", 0), ("2.0 (estéreo)", 2), ("5.1", 6), ("5.1.4", 16), ("7.1.4", 19)]
 TOOL_ROWS = [("mp4box", "MP4Box"), ("ffmpeg", "ffmpeg (build DTV+/LCEVC)"), ("mpegh_ui", "mpeghUiManager"), ("mpegh_decoder", "mpeghDecoder"),
-             ("ffplay", "ffplay (opcional: prévia de vídeo)")]
+             ("ffplay", "ffplay (opcional)")]
 
 
 # usado só se o dtv_tools não informar a tabela de codificadores no `describe` (versão antiga)
