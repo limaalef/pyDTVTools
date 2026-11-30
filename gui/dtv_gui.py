@@ -29,6 +29,7 @@ from pathlib import Path  # noqa: E402
 
 from PySide6.QtCore import QEasingCurve, QPropertyAnimation, QRectF, QSettings, QSize, QStandardPaths, Qt, QTime, QTimer, QUrl, Signal  # noqa: E402
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter, QPalette  # noqa: E402
+from PySide6.QtWidgets import QSizePolicy  # noqa: E402
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,  # noqa: E402
                                QFrame, QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
                                QMessageBox, QPushButton, QRadioButton, QScrollArea, QSpinBox, QStackedWidget, QStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTimeEdit, QTreeWidget,
@@ -45,6 +46,47 @@ from dtv_gui_style import AccentButton, FluentStyle, accent_of, apply_backdrop, 
 from dtv_gui_widgets import FormLayout as QFormLayout  # noqa: E402,F811  (formulários com o texto centralizado na linha)
 from dtv_gui_widgets import (CardBox, WheelGuard, svg_icon, fit_view, AvailabilityChart, Collapsible, Colors, CutTimeline, FileEdit, ImagePreview, ItemList,  # noqa: E402
                              SpeakerDiagram, StatusIcon, TaskPanel, TracksChart, fmt_clock, fmt_hms, muted_label, mix, ActionBar, ContentFrame, set_px, tone)
+
+
+def pair_grid(rows, label_w=132) -> QGridLayout:
+    """
+    Grade de duas colunas (rótulo + campo | rótulo + campo) com as duas colunas de campo sempre do mesmo tamanho, qualquer que seja a largura
+    da janela. Cada linha é (esquerda, direita); cada lado é None, ("Rótulo", campo) ou um widget solto (caixa de seleção: fica na coluna
+    do campo; sem nada do outro lado, ocupa as duas colunas). "botão" = ("<", widget): botão alinhado à margem direita, na linha toda.
+    """
+    g = QGridLayout()
+    g.setContentsMargins(0, 0, 0, 0)
+    g.setHorizontalSpacing(12)
+    g.setVerticalSpacing(12)
+    g.setColumnMinimumWidth(0, label_w)
+    g.setColumnMinimumWidth(3, label_w)
+    g.setColumnMinimumWidth(2, 12)
+    g.setColumnStretch(1, 1)
+    g.setColumnStretch(4, 1)
+
+    def side(r, item, c_label, c_field, span=1):
+        if item is None:
+            return
+        if isinstance(item, tuple):
+            lb = item[0] if isinstance(item[0], QLabel) else QLabel(item[0])
+            lb.setFixedWidth(label_w)
+            lb.setWordWrap(True)
+            set_px(lb, 13)
+            lb.setProperty("formLabel", True)
+            tone(lb, 0.77)
+            g.addWidget(lb, r, c_label, Qt.AlignmentFlag.AlignVCenter)
+            item = item[1]
+            item.setSizePolicy(QSizePolicy.Policy.Ignored, item.sizePolicy().verticalPolicy())
+            item.setMaximumWidth(16777215)                         # os campos numéricos têm largura máxima própria: aqui seguem a coluna
+        g.addWidget(item, r, c_field, 1, span, Qt.AlignmentFlag.AlignVCenter)
+
+    for r, (lf, rt) in enumerate(rows):
+        if lf == "<":                                              # botão à direita
+            g.addWidget(rt, r, 0, 1, 5, Qt.AlignmentFlag.AlignRight)
+            continue
+        side(r, lf, 0, 1, 1 if rt is not None else 4)
+        side(r, rt, 3, 4)
+    return g
 
 
 def left(*widgets) -> QHBoxLayout:
@@ -302,7 +344,7 @@ class TsPage(Page):
         lay.addLayout(pair)
         self.files.changed.connect(lambda: self.name.setEnabled(len(self.files.values()) <= 1))
 
-        adv = Collapsible("Avançado: programa, PIDs e frame rate", flat=True)
+        adv = Collapsible("Avançado: programa, PIDs e frame rate")
         self.adv = adv
         self.inspect_btn = QPushButton("Inspecionar PIDs do 1º arquivo")
         self.inspect_btn.clicked.connect(self.inspect)
@@ -699,7 +741,7 @@ class AudioPage(Page):
         g, f = self.group("Arquivo")
         self.input = FileEdit("open", VIDEO_FILTER + ";;Transport stream (*.ts *.mts *.m2ts)", "MP4 com áudio MPEG-H (mhm1)", key="audio_in")
         self.layout_cb = native_combo()
-        self.compat = QCheckBox("Modo de compatibilidade: renderizar 5.1.4 como 5.1")
+        self.compat = QCheckBox("Modo de compatibilidade (tratar 5.1.4 como 5.1)")
         self.scan_btn = QPushButton("Analisar áudio")
         self.scan_btn.clicked.connect(self.scan)
         self.action_buttons.append(self.scan_btn)
@@ -1291,7 +1333,7 @@ class TranscodePage(Page):
         self.preset_save.clicked.connect(self._save_preset)
         self.preset_del.clicked.connect(self._delete_preset)
 
-        gv, fv = self.group("Vídeo")
+        gv, fv = self.group("Vídeo", 132)
         self.encs = (self.win.core_info or {}).get("encoders") or FALLBACK_ENCODERS     # tabela do dtv_tools (describe)
         self.crf = self.spin(0, 63, 18, 0.5, 1)
         self.encoder = QComboBox()
@@ -1305,22 +1347,11 @@ class TranscodePage(Page):
             self.container.addItem(t, v)
         self.size = QLineEdit()
         self.size.setPlaceholderText("Automático  ex.: 3840x2160")
-        self.nolcevc = QCheckBox("A fonte não tem LCEVC (arquivo HDR10 comum)")
+        self.nolcevc = QCheckBox("A fonte não tem LCEVC")
         self.limit = self.spin(0, 86400, 0, 5, special="Arquivo inteiro", suffix=" s")
         self.crf_lb = QLabel("Qualidade (CRF)")
         self.maxrate = self.spin(0, 500, 0, 1, 1, special="Sem limite", suffix=" Mbps")
         self._encoder_changed()                                      # agora que o campo existe: dica com a referência do codec
-        grid = QHBoxLayout()                                         # duas colunas de campos lado a lado
-        grid.setSpacing(24)
-        for rows in ((("Codificador", self.encoder), ("Velocidade (preset)", self.preset), ("Contêiner", self.container)),
-                     ((self.crf_lb, self.crf), ("Limite de bitrate", self.maxrate), ("Tamanho de saída", self.size))):
-            col = QFormLayout(label_w=118)
-            for lb, fld in rows:
-                col.addRow(lb, fld)
-            grid.addLayout(col, 1)
-        fv.addRow(grid)
-        fv.addRow("Codificar apenas os primeiros", self.limit)
-        fv.addRow("", self.nolcevc)
         self.nosubs = QCheckBox("Remover as legendas da origem")
         self.nosubs.setToolTip("O ffmpeg não grava legenda TTML (stpp) em MP4; a cópia é feita depois da codificação, com o MP4Box. Em MKV a legenda não é copiada.")
         fv.addRow("", self.nosubs)
@@ -1330,8 +1361,16 @@ class TranscodePage(Page):
         self.tc_sub_fmt.addItem("Ambos", "both")
         self.tc_sub_fmt.setToolTip("O TTML (stpp) dentro do MP4 quase nenhum player lê. O tx3g (mov_text) é lido pelo ffmpeg, VLC, mpv, QuickTime, a maioria das TVs e Plex/Jellyfin/Emby; perde só posição e cor.")
         self.tc_sub_srt = QCheckBox("Salvar também um arquivo .srt")
-        fv.addRow("Legenda TTML da origem", self.tc_sub_fmt)
-        fv.addRow("", self.tc_sub_srt)
+        vgrid = QWidget()
+        vf = QFormLayout(vgrid, label_w=132)
+        vf.setContentsMargins(0, 0, 0, 0)
+        vf.addRow(pair_grid([(("Codificador", self.encoder), (self.crf_lb, self.crf)),
+                             (("Velocidade (preset)", self.preset), ("Limite de bitrate", self.maxrate)),
+                             (("Contêiner", self.container), ("Tamanho de saída", self.size)),
+                             (("Codificar apenas os primeiros", self.limit), ("Legenda TTML da origem", self.tc_sub_fmt)),
+                             (self.nolcevc, self.nosubs),
+                             (None, self.tc_sub_srt)]))
+        fv.addRow(vgrid)
         self.nosubs.toggled.connect(lambda on: (self.tc_sub_fmt.setEnabled(not on), self.tc_sub_srt.setEnabled(not on)))
         self.remember("transcode", {"nosubs": self.nosubs, "tc_sub_fmt": self.tc_sub_fmt, "tc_sub_srt": self.tc_sub_srt})
         adv = Collapsible("Avançado: codificador", flat=True)
@@ -1343,7 +1382,7 @@ class TranscodePage(Page):
         fv.addRow(adv)
         lay.addWidget(gv)
 
-        ga, fa = self.group("Áudio", 118)
+        ga, fa = self.group("Áudio", 132)
         self.audio_mode = QComboBox()
         for t, v in (("Renderizar presets como faixas separadas", "render"), ("Manter só a faixa MPEG-H original (cópia)", "copy"), ("Sem áudio", "none")):
             self.audio_mode.addItem(t, v)
@@ -1355,33 +1394,24 @@ class TranscodePage(Page):
         self.adelay = QLineEdit("auto")
         self.adelay.setToolTip("auto = início da trilha original, ou um número em milissegundos")
         self.layout_cb = native_combo()
-        self.compat = QCheckBox("Modo de compatibilidade: renderizar 5.1.4 como 5.1")
+        self.compat = QCheckBox("Modo de compatibilidade (tratar 5.1.4 como 5.1)")
         fa.addRow("Modo", self.audio_mode)
         self.render_box = QWidget()
-        rf = QFormLayout(self.render_box, label_w=118)
+        rf = QFormLayout(self.render_box, label_w=132)
         rf.setContentsMargins(0, 0, 0, 0)
         self.norm = NormalizeRow()
-        def acols(*cols):                                            # colunas lado a lado, como em Vídeo
-            g = QHBoxLayout()
-            g.setSpacing(24)
-            for rows in cols:
-                col = QFormLayout(label_w=118)
-                for lb, fld in rows:
-                    col.addRow(lb, fld)
-                g.addLayout(col, 1)
-            return g
-        rf.addRow(acols((("Layout nativo", self.layout_cb),), (("Formato", self.afmt),)))
-        rf.addRow("", self.compat)
-        rf.addRow(acols((("Atraso (ms)", self.adelay),), (("Normalizar volume", self.norm),)))
-        rf.addRow("", self.keep_orig)
-        self.scan_btn = QPushButton("Analisar áudio do 1º arquivo")
+        self.scan_btn = AccentButton("Analisar áudio (apenas 1º arquivo)")
         self.scan_btn.clicked.connect(self.scan)
         self.action_buttons.append(self.scan_btn)
-        rf.addRow("", left(self.scan_btn))
+        rf.addRow(pair_grid([(("Layout nativo", self.layout_cb), ("Formato", self.afmt)),
+                             (self.compat, None),
+                             (("Atraso (ms)", self.adelay), ("Normalizar volume", self.norm)),
+                             (self.keep_orig, None),
+                             ("<", self.scan_btn)]))
         self.catalog = CatalogView()
         self.catalog.setVisible(False)
         rf.addRow(self.catalog)
-        rf.addRow("", muted_label("Sem análise, todos os presets são renderizados (padrão do dtv_tools). A seleção vale para todos os arquivos da fila."))
+        rf.addRow("", muted_label("Sem análise, todos os presets disponíveis são renderizados. A seleção vale para todos os arquivos da fila."))
         fa.addRow(self.render_box)
         self.audio_mode.currentIndexChanged.connect(lambda: self.render_box.setVisible(self.audio_mode.currentData() == "render"))
         lay.addWidget(ga)
@@ -1909,21 +1939,23 @@ class FramePage(Page):
         self.avif_chroma.addItem("4:2:0 (mais compatível)", "420")
         self.outdir = FileEdit("dir", placeholder="Mesma pasta do arquivo de entrada", key="fr_out")
         self.overwrite = QCheckBox("Substituir arquivos existentes")
-        boxes = QHBoxLayout()
-        boxes.setSpacing(16)
-        for title, items in (("HDR nativo", (self.hdr_png, self.hdr_avif)), ("SDR", (self.sdr_png, self.sdr_jpg))):
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(16)
+        grid.setVerticalSpacing(12)
+        for c in range(4):
+            grid.setColumnStretch(c, 1)
+        for col, (title, items) in ((0, ("HDR nativo", (self.hdr_png, self.hdr_avif))), (2, ("SDR", (self.sdr_png, self.sdr_jpg))),):
             gb = QGroupBox(title)
             gl = QVBoxLayout(gb)
             gl.setSpacing(8)
             for w in items:
                 gl.addWidget(w)
-            boxes.addWidget(gb, 1)
-        g.body.addLayout(boxes)
-        cols = QHBoxLayout()
-        cols.setSpacing(16)
-        for cap, w in (("Qualidade JPG", self.jpgq), ("AVIF · CRF", self.avif_crf), ("AVIF · croma", self.avif_chroma)):
-            cols.addWidget(self._caption(cap, w), 1)
-        g.body.addLayout(cols)
+            grid.addWidget(gb, 0, col, 1, 2)
+        for col, (cap, w) in enumerate((("AVIF · CRF", self.avif_crf), ("AVIF · croma", self.avif_chroma), ("Qualidade JPG", self.jpgq),)):
+            w.setMaximumWidth(16777215)
+            w.setSizePolicy(QSizePolicy.Ignored, w.sizePolicy().verticalPolicy())
+            grid.addWidget(self._caption(cap, w), 1, col)
+        g.body.addLayout(grid)
         fo = g.form()
         fo.addRow("Pasta de saída", self.outdir)
         fo.addRow("", self.overwrite)
@@ -2178,7 +2210,7 @@ class DashPage(Page):
             (w.currentTextChanged if isinstance(w, QComboBox) else w.valueChanged).connect(lambda *_: self._adv_summary())
         self._adv_summary()
         self.update_buttons()
-        self.remember("dash", {"subs": self.subs, "sub_fmt": self.sub_fmt, "sub_srt": self.sub_srt})                       # a escolha de gravar ou não a legenda é lembrada
+        self.remember("dash", {"subs": self.subs, "sub_fmt": self.sub_fmt, "sub_srt": self.sub_srt, "save_dir": self.save_dir.edit})                       # a escolha de gravar ou não a legenda é lembrada
         self.info_runner = Runner(self.win.runner.env_extra, self, name="dash")        # a verificação não usa o painel de tarefas
         self.info_runner.resultReady.connect(lambda job, res: self._info_result(res))
         self.info_runner.errorReported.connect(lambda job, msg: self._info_error(msg))
