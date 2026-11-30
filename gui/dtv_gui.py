@@ -1347,10 +1347,10 @@ class TranscodePage(Page):
         self.audio_mode = QComboBox()
         for t, v in (("Renderizar presets como faixas separadas", "render"), ("Manter só a faixa MPEG-H original (cópia)", "copy"), ("Sem áudio", "none")):
             self.audio_mode.addItem(t, v)
-        self.keep_orig = QCheckBox("Manter também a faixa MPEG-H original (por último)")
+        self.keep_orig = QCheckBox("Manter também a faixa MPEG-H original")
         self.keep_orig.setChecked(True)
         self.afmt = QComboBox()
-        for t, v in (("Automático (AAC 2.0, E-AC-3 5.1, WAV acima)", "auto"), ("AAC", "aac"), ("E-AC-3", "eac3"), ("FLAC", "flac"), ("WAV 24 bits", "wav")):
+        for t, v in (("Automático (AAC p/ 2.0, E-AC-3 p/ 5.1, WAV p/ acima)", "auto"), ("AAC", "aac"), ("E-AC-3", "eac3"), ("FLAC", "flac"), ("WAV 24 bits", "wav")):
             self.afmt.addItem(t, v)
         self.adelay = QLineEdit("auto")
         self.adelay.setToolTip("auto = início da trilha original, ou um número em milissegundos")
