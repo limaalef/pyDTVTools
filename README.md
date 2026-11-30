@@ -8,7 +8,9 @@ Caso você seja um uusário que tenha ressalvas ao uso de inteligência artifica
 
 Este projeto conta com uma interface gráfica e releases automáticos com o executável compilado para Mac OS ARM e Intel, Linux e Windows. Esta interface utiliza-se de todos os comandos implementados e fornece uma experiência melhor para usuários menos técnicos
 
+![Acesso via ADB](assets/acesso_adb.png)
 ![Captura DASH DTV+](assets/captura_dash.png)
+![Recuperar gravação](assets/recuperar_gravacao.png)
 ![Captura de frame](assets/frame.png)
 ![Cortar MP4](assets/cortar_mp4.png)
 ![MPEG-TS para MP4](assets/mpegts-to-mp4.png)
