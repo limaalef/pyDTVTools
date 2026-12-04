@@ -1,0 +1,368 @@
+"""Recursos recentes do dtv_rec: desativar/reativar, EPG x agendamentos, nome dos arquivos, sintonia ao abrir o app, PATH do serviço,
+senha e acesso pela rede local, pasta de gravação, estado corrompido e a formatação do sinal na página."""
+import base64
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import rec_fakes as F  # noqa: E402
+from test_rec_engine import SCHED, FakeCapture, env, run_of, until  # noqa: E402,F401  (env é uma fixture)
+
+from dtv_rec import naming  # noqa: E402
+from dtv_rec.config import Config, search_path  # noqa: E402
+from dtv_rec.engine import Conflict, Engine  # noqa: E402
+from dtv_rec.server import App, make_server, serve_in_thread  # noqa: E402
+from dtv_rec.store import Store  # noqa: E402
+from dtv_rec.tv import Tv, TvError  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+# ───────────── desativar e reativar ─────────────
+def test_deactivate_stops_and_packages_running_recording(env):
+    eng, clock, tv, store, _ = env
+    s = eng.save_schedule(SCHED)
+    clock.at("2026-12-01 19:20:00")
+    until(eng, lambda: run_of(eng) and run_of(eng).state == "recording")
+    cap = FakeCapture.made[0]
+    eng.set_active(s["id"], False)
+    assert cap.stop_sent and run_of(eng).state == "packaging"          # parou e está empacotando (o MP4 fica com o que já foi gravado)
+    cap.finish()
+    eng.tick()
+    assert run_of(eng).state == "stopped" and store.get(s["id"])["ativo"] is False
+
+
+def test_deactivate_before_start_cancels_the_pending_run(env):
+    eng, clock, tv, store, _ = env
+    s = eng.save_schedule(SCHED)
+    clock.at("2026-12-01 19:07:40")
+    until(eng, lambda: run_of(eng) and run_of(eng).state == "ready")
+    eng.set_active(s["id"], False)
+    assert run_of(eng).state == "cancelled" and not FakeCapture.made
+
+
+def test_reactivate_inside_window_starts_recording(env):
+    eng, clock, tv, store, _ = env
+    s = eng.save_schedule(dict(SCHED, ativo=False))
+    clock.at("2026-12-01 19:20:00")
+    eng.tick()
+    assert not eng.runs
+    eng.set_active(s["id"], True)
+    until(eng, lambda: run_of(eng) and run_of(eng).state == "recording")
+    assert len(FakeCapture.made) == 1
+
+
+def test_reactivate_does_not_start_over_another_channel_recording(env):
+    eng, clock, tv, store, _ = env
+    eng.save_schedule(dict(SCHED, nome="A", ini="19:00", fim="19:50", antes=0))
+    clock.at("2026-12-01 19:10:00")
+    until(eng, lambda: run_of(eng) and run_of(eng).state == "recording")
+    b = store.add(dict(SCHED, nome="B", canal_id="urn:o", canal_nome="Outro", ativo=False, ini="19:05", fim="19:45"))
+    with pytest.raises(Conflict, match="Sobrepõe"):                          # a TV só toca um canal: reativar por cima de outro canal é recusado
+        eng.set_active(b["id"], True)
+    eng.tick()
+    assert [r.sched["nome"] for r in eng.runs.values() if r.state == "recording"] == ["A"] and len(FakeCapture.made) == 1
+    assert store.get(b["id"])["ativo"] is False
+
+
+# ───────────── EPG x agendamentos ─────────────
+def _z(s):
+    return datetime.fromisoformat(s).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _epg(eng, store, programs):
+    store.set_epg({"atualizado": "2026-12-01T10:00:00", "servicos": {"urn:g": [
+        {"id": f"p{i}", "programName": n, "dateTimeIni": _z(a), "dateTimeEnd": _z(b)} for i, (n, a, b) in enumerate(programs)]}})
+
+
+def test_epg_marks_every_program_covered_by_a_schedule_ignoring_margins(env):
+    eng, clock, tv, store, _ = env
+    clock.at("2026-12-01 10:00:00")
+    _epg(eng, store, [("P1", "2026-12-01 14:00", "2026-12-01 15:30"), ("P2", "2026-12-01 15:30", "2026-12-01 17:00"),
+                      ("P3", "2026-12-01 17:00", "2026-12-01 18:00"), ("P0", "2026-12-01 12:30", "2026-12-01 14:00")])
+    eng.save_schedule(dict(SCHED, ini="14:00", fim="17:00", antes=5, depois=5))               # as folgas não contam para marcar o programa
+    got = {p["nome"]: p["estado"] for p in eng.epg("urn:g")["programas"]}
+    assert got == {"P0": "", "P1": "sch", "P2": "sch", "P3": ""}
+
+
+def test_epg_ignores_inactive_schedule_and_other_channel(env):
+    eng, clock, tv, store, _ = env
+    clock.at("2026-12-01 10:00:00")
+    _epg(eng, store, [("P1", "2026-12-01 14:00", "2026-12-01 15:30")])
+    eng.save_schedule(dict(SCHED, ini="14:00", fim="15:30", ativo=False))
+    eng.save_schedule(dict(SCHED, ini="14:00", fim="15:30", canal_id="urn:outro"))
+    assert eng.epg("urn:g")["programas"][0]["estado"] == ""
+
+
+# ───────────── nome dos arquivos ─────────────
+def test_name_tokens_hh_min_seg():
+    ctx = naming.context(datetime(2026, 12, 1, 7, 5, 9), {"canal_nome": "Globo", "nome": "SP2"})
+    assert (ctx["hh"], ctx["min"], ctx["seg"], ctx["hora"]) == ("07", "05", "09", "070509")
+    assert naming.render("{data}_{hh}h{min}m{seg}s_{programa}", ctx) == "20261201_07h05m09s_SP2"
+    naming.validate("{hh}-{min}-{seg}_{canal}")
+
+
+# ───────────── PATH do serviço ─────────────
+def test_search_path_keeps_process_path_without_duplicates(monkeypatch):
+    sep = os.pathsep
+    monkeypatch.setenv("PATH", sep.join(["/a/bin", "/b/bin", "/a/bin"]))
+    parts = search_path().split(sep)
+    assert parts.count("/a/bin") == 1 and parts.index("/a/bin") < parts.index("/b/bin")
+
+
+# ───────────── configuração: pasta de gravação, senha da rede local ─────────────
+def test_save_dir_validation(tmp_path):
+    cfg = Config(tmp_path / "c.json")
+    with pytest.raises(ValueError, match="caminho completo"):
+        cfg.update({"save_dir": "relativa/pasta"})
+    novo = tmp_path / "x" / "y"
+    cfg.update({"save_dir": str(novo)})
+    assert novo.is_dir() and cfg["save_dir"] == str(novo) and not (novo / ".dtv_rec_teste").exists()
+    arq = tmp_path / "arquivo"
+    arq.write_text("x")
+    with pytest.raises(ValueError, match="Não consigo gravar"):
+        cfg.update({"save_dir": str(arq / "sub")})
+    cfg.update({"save_dir": ""})
+    assert cfg["save_dir"] == ""
+
+
+def test_lan_password_is_hashed_checked_and_never_exposed(tmp_path):
+    cfg = Config(tmp_path / "c.json")
+    assert not cfg.lan_enabled() and cfg.as_dict()["lan_password_set"] is False
+    cfg.update({"lan": "true", "lan_user": "ana"})
+    assert not cfg.lan_enabled()                                        # sem senha a rede local continua fechada
+    with pytest.raises(ValueError, match="6 caracteres"):
+        cfg.set_lan_password("123")
+    cfg.set_lan_password("segredo1")
+    assert cfg.lan_enabled()
+    assert cfg.check_lan("ana", "segredo1") and not cfg.check_lan("ana", "segredo2") and not cfg.check_lan("bob", "segredo1")
+    assert not cfg.check_lan("", "")
+    d = cfg.as_dict()
+    assert "lan_hash" not in d and d["lan_password_set"] is True
+    raw = (tmp_path / "c.json").read_text(encoding="utf-8")
+    assert "segredo1" not in raw and "pbkdf2$" in raw                   # só o hash vai para o arquivo
+    assert Config(tmp_path / "c.json").check_lan("ana", "segredo1")     # e sobrevive a reabrir
+    cfg.update({"lan_user": ""})
+    assert not cfg.lan_enabled()
+
+
+# ───────────── servidor: rede local ─────────────
+def _lan_ip():
+    for probe in (lambda: _udp_ip(), lambda: socket.gethostbyname(socket.gethostname())):
+        try:
+            ip = probe()
+        except OSError:
+            continue
+        if ip and not ip.startswith("127."):
+            return ip
+    return ""
+
+
+def _udp_ip():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+        sk.connect(("192.0.2.1", 9))                                    # não envia nada: só descobre qual interface sairia
+        return sk.getsockname()[0]
+
+
+def _app(tmp_path, lan):
+    cfg = Config(tmp_path / "c.json")
+    if lan:
+        cfg.update({"lan": True, "lan_user": "ana"})
+        cfg.set_lan_password("segredo1")
+    store = Store(tmp_path / "s.json")
+    tv = Tv(cfg)
+    return App(cfg, store, tv, Engine(cfg, store, tv))
+
+
+def _get(url, auth=None, method="GET", body=None, headers=None):
+    h = dict(headers or {})
+    if auth:
+        h["Authorization"] = "Basic " + base64.b64encode(auth.encode()).decode()
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method=method, headers=h, data=body), timeout=5) as r:
+            return r.status, dict(r.headers)
+    except urllib.error.HTTPError as e:
+        return e.code, dict(e.headers)
+
+
+def test_server_binds_loopback_only_by_default(tmp_path):
+    srv = make_server(_app(tmp_path, lan=False), 0)
+    try:
+        assert srv.server_address[0] == "127.0.0.1"
+    finally:
+        srv.server_close()
+
+
+@pytest.mark.skipif(not _lan_ip(), reason="a máquina não tem endereço fora do loopback")
+def test_lan_access_requires_credentials(tmp_path):
+    srv = make_server(_app(tmp_path, lan=True), 0)
+    serve_in_thread(srv)
+    try:
+        assert srv.server_address[0] == "0.0.0.0"
+        base = f"http://{_lan_ip()}:{srv.server_address[1]}"
+        st, hd = _get(base + "/api/status")
+        assert st == 401 and "Basic" in hd.get("WWW-Authenticate", "")
+        assert _get(base + "/api/status", "ana:errada")[0] == 401
+        assert _get(base + "/api/status", "ana:segredo1")[0] == 200
+        assert _get(base + "/", "ana:segredo1")[0] == 200
+        json_h = {"Content-Type": "application/json"}
+        assert _get(base + "/api/nada", "ana:segredo1", "POST", b"{}", json_h)[0] == 404                       # autenticou: chega na rota
+        assert _get(base + "/api/nada", "ana:segredo1", "POST", b"{}", dict(json_h, Origin="http://evil.example"))[0] == 403
+        assert _get(base + "/api/nada", "ana:segredo1", "POST", b"{}", {"Content-Type": "text/plain"})[0] == 415
+        loop = f"http://127.0.0.1:{srv.server_address[1]}"
+        assert _get(loop + "/api/status")[0] == 200                                                             # a própria máquina não precisa de senha
+    finally:
+        srv.shutdown()
+
+
+@pytest.mark.skipif(not _lan_ip(), reason="a máquina não tem endereço fora do loopback")
+def test_lan_blocks_after_repeated_failures(tmp_path, monkeypatch):
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    srv = make_server(_app(tmp_path, lan=True), 0)
+    serve_in_thread(srv)
+    try:
+        base = f"http://{_lan_ip()}:{srv.server_address[1]}"
+        codes = [_get(base + "/api/status", "ana:x")[0] for _ in range(9)]
+        assert codes[:8] == [401] * 8 and codes[8] == 429
+        assert _get(base + "/api/status", "ana:segredo1")[0] == 429                                             # bloqueado mesmo com a senha certa
+    finally:
+        srv.shutdown()
+
+
+def test_lan_off_blocks_remote_even_with_credentials_saved(tmp_path):
+    app = _app(tmp_path, lan=True)
+    app.cfg.update({"lan": False})
+    srv = make_server(app, 0)
+    try:
+        assert srv.server_address[0] == "127.0.0.1"
+    finally:
+        srv.server_close()
+
+
+# ───────────── CLI: senha da rede local ─────────────
+def _cli(args, home, stdin=None):
+    env_ = dict(os.environ, DTV_REC_HOME=str(home), PYTHONPATH=str(ROOT), PYTHONIOENCODING="utf-8")
+    return subprocess.run([sys.executable, "-m", "dtv_rec"] + args, capture_output=True, text=True, env=env_, cwd=str(ROOT), timeout=60, input=stdin)
+
+
+def test_cli_lan_password_comes_from_stdin_and_hash_is_not_settable(tmp_path):
+    r = _cli(["config", "set", "lan_user=ana", "lan=true", "lan_password=-"], tmp_path, stdin="segredo1\n")
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert d["lan"] is True and d["lan_user"] == "ana" and d["lan_password_set"] is True and "lan_hash" not in d and "segredo1" not in r.stdout
+    assert _cli(["config", "set", "lan_password=-"], tmp_path, stdin="123\n").returncode == 2
+    assert _cli(["config", "set", "lan_hash=x"], tmp_path).returncode == 2
+
+
+# ───────────── estado corrompido ─────────────
+def test_corrupted_state_is_kept_aside(tmp_path):
+    p = tmp_path / "state.json"
+    p.write_text("{ isto não é json", encoding="utf-8")
+    st = Store(p)
+    assert st.schedules() == []
+    assert list(tmp_path.glob("state.json.corrompido-*"))               # a cópia fica para análise antes da próxima gravação
+
+
+# ───────────── sintonia: app recém-aberto ─────────────
+@pytest.fixture
+def rig(tmp_path):
+    adb = F.make_adb(tmp_path / "adb")
+    fake = F.FakeTv(tmp_path / "adb", select_delay=0.1)
+    fake.set_epg(datetime.now())
+    port = fake.start()
+    cfg = Config(tmp_path / "c.json")
+    cfg.update({"device": "192.168.0.20", "adb": adb, "api_port": port})
+    yield Tv(cfg), fake, cfg
+    fake.stop()
+
+
+@pytest.mark.parametrize("raw", [None, [], "", "texto", {}, [None], 7])
+def test_current_tolerates_empty_answers_of_a_fresh_app(rig, raw):
+    tv, fake, _ = rig
+    tv.launch_app()
+    fake.raw_current = raw if raw is not None else ""
+    if raw is None:
+        fake.raw_current = None
+        fake.current = ""
+    cur = tv.current()
+    assert cur["id"] == "" or raw is None
+    assert set(cur) == {"id", "nome", "video_url", "programa"}
+
+
+def test_current_accepts_a_list_answer(rig):
+    tv, fake, _ = rig
+    tv.launch_app()
+    fake.raw_current = [{"channelName": "Globo DTV+", "layers": {"core": {"globalServiceID": "urn:tv30:globospo", "videoUrl": "http://x/m.mpd"}}}]
+    assert tv.current()["id"] == "urn:tv30:globospo"
+
+
+def test_settle_app_needs_two_equal_readings_with_video(rig):
+    tv, fake, _ = rig
+    tv.launch_app()
+    seq = iter([{"id": "", "nome": "", "video_url": "", "programa": {}},
+                {"id": "a", "nome": "A", "video_url": "u1", "programa": {}},
+                {"id": "b", "nome": "B", "video_url": "u2", "programa": {}},       # mudou: recomeça a contagem
+                {"id": "b", "nome": "B", "video_url": "u2", "programa": {}},
+                {"id": "b", "nome": "B", "video_url": "u2", "programa": {}}])
+    reads = []
+    tv.current = lambda: reads.append(1) or next(seq)
+    tr = __import__("dtv_rec.tv", fromlist=["Trace"]).Trace()
+    tv.settle_app(settle=10, sleep=lambda s: None, trace=tr)
+    assert len(reads) == 5 and tr.events[-1]["ev"] == "app_assentou"
+
+
+def test_settle_app_gives_up_without_blocking_forever(rig):
+    tv, fake, _ = rig
+    tv.current = lambda: {"id": "", "nome": "", "video_url": "", "programa": {}}
+    tr = __import__("dtv_rec.tv", fromlist=["Trace"]).Trace()
+    t = time.time()
+    tv.settle_app(settle=0.3, sleep=lambda s: time.sleep(0.05), trace=tr)
+    assert tr.events[-1]["ev"] == "app_nao_assentou" and time.time() - t < 3
+
+
+def test_ensure_app_reports_whether_it_had_to_open(rig):
+    tv, fake, _ = rig
+    tv.settle_app = lambda **kw: None
+    assert tv.ensure_app(sleep=lambda s: time.sleep(0.05)) is True       # estava fechado: abriu agora
+    assert tv.ensure_app(sleep=lambda s: time.sleep(0.05)) is False      # já aberto
+
+
+def test_tune_first_time_with_fresh_app_selects_the_channel(rig):
+    tv, fake, _ = rig
+    url = tv.tune("urn:tv30:globospo", timeout=10, sleep=lambda s: time.sleep(0.05))
+    assert fake.selected == ["urn:tv30:globospo"] and url.endswith("/mpd.mpd")
+
+
+def test_tune_fails_clearly_when_manifest_never_answers(rig):
+    tv, fake, _ = rig
+    fake.mpd_up = False
+    tv.link_status()
+    tv.launch_app()
+    with pytest.raises(TvError, match="manifesto"):
+        tv.tune("urn:tv30:globospo", timeout=2, sleep=lambda s: time.sleep(0.1))
+
+
+# ───────────── página: formatação do sinal ─────────────
+@pytest.mark.skipif(not shutil.which("node"), reason="node não instalado")
+def test_web_signal_formatting_and_syntax():
+    js = (ROOT / "dtv_rec" / "web" / "app.js").read_text(encoding="utf-8")
+    assert subprocess.run(["node", "--check", str(ROOT / "dtv_rec" / "web" / "app.js")], capture_output=True).returncode == 0
+    a, b = js.index("function meter("), js.index("function renderHw(")
+    script = js[a:b] + """
+const out = [db(12453), db(24153), db(-2000), db(null), db('x'), meter(63).includes('width:63%'), meter(150).includes('100%'), meter(-5).includes('0%'), meter(undefined)];
+console.log(JSON.stringify(out));"""
+    r = subprocess.run(["node", "-e", script], capture_output=True, text=True)
+    assert json.loads(r.stdout) == ["12,5 dB", "24,2 dB", "-2,0 dB", "—", "—", True, True, True, "—"]

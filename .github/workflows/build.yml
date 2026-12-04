@@ -35,6 +35,10 @@ jobs:
         run: python tests/gui/functional.py
         env:
           QT_QPA_PLATFORM: offscreen
+      - name: Teste funcional da página do servidor de gravação
+        run: python tests/gui/rec_page.py
+        env:
+          QT_QPA_PLATFORM: offscreen
 
   build:
     name: Build ${{ matrix.name }}

@@ -16,6 +16,23 @@ Este projeto conta com uma interface gráfica e releases automáticos com o exec
 ![MPEG-TS para MP4](assets/mpegts-to-mp4.png)
 ![Recodificar](assets/recodificar.png)
 
+## Servidor de gravação agendada
+
+O módulo `dtv_rec` (separado do `dtv_tools.py`) sobe uma página local para agendar gravações do DTV+ pela TV conectada por adb. Ele só atende em `127.0.0.1`, na máquina que roda o adb.
+
+```
+python -m dtv_rec config set device=192.168.0.20 save_dir=D:\Gravacoes   # uma vez
+python -m dtv_rec check            # garante adb + forward da porta 44642 e mostra o estado
+python -m dtv_rec serve            # página em http://127.0.0.1:8787
+```
+
+- **Agendamento:** canal, nome do programa, data ou dias da semana, início e fim com folgas (padrão em Configurações). Um agendamento cujo início já passou grava na hora até o fim previsto. A TV só toca um canal por vez: agendamentos em canais diferentes não podem se sobrepor (a sintonia começa 30 s antes); no mesmo canal podem.
+- **EPG:** vem da própria TV (`/internal/tv3/all-services/info/esg`); programas encerrados (pela hora da máquina) não aparecem. Escolher um programa abre o agendamento já preenchido.
+- **Parar:** empacota o MP4 com o que já foi gravado.
+- **Interface gráfica:** a página "Servidor de gravação" configura, inicia e para o servidor e mostra o estado do adb.
+- **Serviço do Windows:** `python -m dtv_rec service install` (ou o botão da interface; no app compilado, `DTV-Tools --rec service install`) com o [WinSW](https://github.com/winsw/winsw) v3. Roda com a sua conta (o Windows pede o usuário e a senha na instalação), porque a autorização do adb e as pastas de gravação são do usuário.
+- Dados em `%APPDATA%\DTV\rec` (`~/.config/dtv/rec` fora do Windows): configuração, agenda e histórico.
+
 ## Comandos e outras explicações
 
 | Comando | Descrição |
@@ -429,6 +446,10 @@ limitá-lo a quando a janela não está em foco (o padrão) ou enviar um aviso d
 Para qualquer programa que controle o script, `--json` imprime **somente** eventos JSON Lines no stdout (`hello`, `begin` com as
 etapas e seus pesos, `progress` com a etapa e sua fração, `log`, `result`, `error`), `--control` permite parar a execução pelo
 stdin e `describe` imprime comandos, opções, ferramentas, formatos e layouts em JSON. Os campos só são acrescentados.
+
+### Servidor de gravação (DTV+ Recording Server)
+
+O pacote `dtv_rec/` agenda e grava programas do DTV+ pela TV (adb), com página web, linha de comando (`python -m dtv_rec ...`, ou `DTV-Tools.exe --rec ...`), serviço do Windows e acesso opcional pela rede local com usuário e senha. Veja [docs/REC.md](docs/REC.md).
 
 ### Gerar o executável e assiná-lo
 

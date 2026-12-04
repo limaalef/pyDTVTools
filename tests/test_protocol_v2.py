@@ -117,7 +117,7 @@ def test_gui_only_uses_flags_and_commands_the_script_has():
     d = json.loads(subprocess.run([sys.executable, str(SCRIPT), "describe"], capture_output=True, text=True, timeout=60).stdout)
     known = {f for c in d["commands"].values() for o in c["options"] for f in o["flags"]}
     src = (ROOT / "gui" / "dtv_gui.py").read_text(encoding="utf-8")
-    used = set(re.findall(r'"(--[a-z0-9][a-z0-9-]*)"', src)) - {"--cli", "--selftest"}
+    used = set(re.findall(r'"(--[a-z0-9][a-z0-9-]*)"', src)) - {"--cli", "--rec", "--selftest"}
     assert used, "no flags found: the regex is stale"
     assert used <= known, sorted(used - known)
     kinds = set(re.findall(r'kind="([a-z0-9-]+)"', src)) - {"ts-inspect", "mp4-list", "x"}

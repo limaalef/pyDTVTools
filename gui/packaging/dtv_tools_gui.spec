@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 # PyInstaller (a partir da raiz do projeto): pyinstaller gui/packaging/dtv_tools_gui.spec --noconfirm
 #   DTV_TOOLS_SRC=<pasta>   (opcional) pasta com MP4Box/ffmpeg/mpegh* a embutir como tools/
-#   DTV_VERSION=1.5.3       (opcional) versão exibida no bundle do macOS
+#   DTV_VERSION=1.6.0       (opcional) versão exibida no bundle do macOS
 #   DTV_ONEDIR=1            (opcional) pasta com _internal/ em vez de um único arquivo (Windows/Linux; o macOS sempre gera .app)
 import os
 import sys
@@ -10,13 +10,14 @@ from pathlib import Path
 GUI = Path(SPECPATH).resolve().parent      # gui/
 ROOT = GUI.parent                           # raiz do projeto (dtv_tools.py)
 NAME = "DTV-Tools"
-VERSION = os.environ.get("DTV_VERSION", "1.5.3")
+VERSION = os.environ.get("DTV_VERSION", "1.6.0")
 # macOS: assinatura Developer ID (opcional). Sem DTV_MAC_IDENTITY o app sai sem assinatura própria (o PyInstaller usa assinatura ad-hoc no arm64).
 MAC_ID = os.environ.get("DTV_MAC_IDENTITY") or None
 ENTITLEMENTS = str(GUI / "packaging" / "entitlements.plist") if MAC_ID else None
 ONEFILE = sys.platform != "darwin" and os.environ.get("DTV_ONEDIR", "") not in ("1", "true", "yes")
 
-datas = [(str(GUI / "packaging" / "icon.png"), "packaging"), (str(GUI / "icons"), "icons")]
+datas = [(str(GUI / "packaging" / "icon.png"), "packaging"), (str(GUI / "icons"), "icons"),
+         (str(ROOT / "dtv_rec" / "web"), "dtv_rec/web")]        # página do servidor de gravação (dtv_rec), servida a partir desta pasta
 tools_src = os.environ.get("DTV_TOOLS_SRC", "")
 if tools_src and Path(tools_src).is_dir() and any(Path(tools_src).iterdir()):
     datas.append((tools_src, "tools"))
@@ -28,7 +29,8 @@ a = Analysis(
     pathex=[str(GUI), str(ROOT)],
     datas=datas,
     # módulos que o dtv_tools importa de forma opcional/tardia (doctor usa __import__)
-    hiddenimports=["dtv_tools", "cutmath", "requests", "rich", "numpy", "PIL", "PIL.Image", "PIL.ImageCms"],
+    hiddenimports=["dtv_tools", "dtv_rec", "dtv_rec.__main__", "dtv_rec.server", "dtv_rec.engine", "dtv_rec.tv", "dtv_rec.capture", "dtv_rec.planner",
+                   "dtv_rec.store", "dtv_rec.config", "dtv_rec.winsvc", "cutmath", "requests", "rich", "numpy", "PIL", "PIL.Image", "PIL.ImageCms"],
     excludes=["tkinter", "unittest", "test", "pydoc_data", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets",
               "PySide6.Qt3DCore", "PySide6.QtQuick", "PySide6.QtQml", "PySide6.QtMultimedia", "PySide6.QtPdf"],
     noarchive=False,

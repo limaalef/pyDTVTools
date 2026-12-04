@@ -4,6 +4,7 @@ dtv_gui.py - interface gráfica nativa (Qt 6 / PySide6) para o dtv_tools.py.
 
   python gui/dtv_gui.py             abre a interface
   python gui/dtv_gui.py --cli ...   (só no app congelado) executa o dtv_tools.py embutido: é como as tarefas rodam em segundo plano
+  python gui/dtv_gui.py --rec ...   (só no app congelado) executa o servidor de gravação (dtv_rec): `--rec serve`, `--rec check`, ...
   python gui/dtv_gui.py --selftest  abre e fecha a janela (teste de fumaça para a CI)
 
 A GUI não importa o dtv_tools: ela monta a linha de comando, roda o subcomando como processo filho com
@@ -13,7 +14,7 @@ import os
 import sys
 
 APP_NAME = "DTV Tools"
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.6.0"
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--cli":
@@ -21,7 +22,13 @@ if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--cli":
     import dtv_tools as _dtv
     sys.exit(_dtv.main(sys.argv[2:]))
 
+if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--rec":
+    # app congelado: o servidor de gravação (módulo dtv_rec, separado do dtv_tools) roda neste mesmo executável; é também o que o serviço do Windows chama
+    import dtv_rec.__main__ as _rec
+    sys.exit(_rec.main(sys.argv[2:]))
+
 import json  # noqa: E402
+import socket  # noqa: E402
 import time  # noqa: E402
 import re  # noqa: E402
 from datetime import datetime  # noqa: E402
@@ -39,6 +46,7 @@ import cutmath  # noqa: E402
 from dtv_gui_notify import Notifier, summarize
 from dtv_gui_presets import PresetStore  # noqa: E402
 from dtv_gui_dash import DashLiveCard  # noqa: E402
+from dtv_gui_rec import RecController  # noqa: E402
 from dtv_gui_update import build_dialog as build_update_dialog, due as update_due, worth_showing as update_worth  # noqa: E402
 import dtv_gui_logs as logs  # noqa: E402
 from dtv_gui_runner import PROTOCOL, Job, Runner, core_fingerprint, hide_console, program_and_prefix  # noqa: E402
@@ -107,8 +115,8 @@ VIDEO_FILTER = "Vídeo MP4 (*.mp4 *.m4v *.mov);;Todos os arquivos (*)"
 TMPDIR_CMDS = {"ts-tv3", "mpegh-scan", "mpegh-audio", "transcode", "frame", "dash-capture"}
 CACHE_CMDS = {"mpegh-scan", "mpegh-audio", "transcode"}
 NATIVE_LAYOUTS = [("Detectar do stream", 0), ("2.0 (estéreo)", 2), ("5.1", 6), ("5.1.4", 16), ("7.1.4", 19)]
-TOOL_ROWS = [("mp4box", "MP4Box"), ("ffmpeg", "ffmpeg (build DTV+/LCEVC)"), ("mpegh_ui", "mpeghUiManager"), ("mpegh_decoder", "mpeghDecoder"),
-             ("ffplay", "ffplay (opcional)")]
+TOOL_ROWS = [("mp4box", "MP4Box"), ("ffmpeg", "ffmpeg (com suporte ao LCEVC e MPEG-H)"), ("mpegh_ui", "mpeghUiManager"), ("mpegh_decoder", "mpeghDecoder"),
+             ("ffplay", "ffplay")]
 
 
 # usado só se o dtv_tools não informar a tabela de codificadores no `describe` (versão antiga)
@@ -3011,6 +3019,358 @@ class _UpdateSink:
         pass
 
 
+def _udp_local_ip() -> str:
+    """Endereço da interface que sairia para a rede (nada é enviado)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sk:
+        sk.connect(("192.0.2.1", 9))
+        return sk.getsockname()[0]
+
+
+class RecPage(Page):
+    title = "DTV+ Recording Server"
+    nav_title = "DTV+ Recording Server"                       # nome curto no menu lateral
+    subtitle = "Agenda e grava o DTV+ numa página web local (só neste computador); garante o adb e o redirecionamento da porta do player"
+    STEPS = ("ADB disponível", "Aparelho conectado e autorizado", "Porta do player redirecionada", "API do player acessível", "Servidor", "Serviço do Windows")
+    IS_WIN = os.name == "nt"
+
+    def build(self, lay):
+        self.ctl = RecController(self)
+        self.ctl.reported.connect(self.on_status)
+        self.ctl.exited.connect(self.on_exit)
+        QApplication.instance().aboutToQuit.connect(lambda: self.ctl.shutdown_blocking(30))
+        self.server_up = False
+        self.cfg: dict = {}
+        self._t_check = 0.0
+        self._t_svc = 0.0
+        self._starting = False
+
+        g, f = self.group("Configuração")
+        self.device = QLineEdit()
+        self.device.setPlaceholderText("IP do aparelho (192.168.0.20 ou 192.168.0.20:5555) ou o serial de um aparelho USB")
+        self.device.setClearButtonEnabled(True)
+        f.addRow("Aparelho", self.device)
+        self.adb_path = FileEdit("open", placeholder="Selecione caso não seja detectado automaticamente", key="adb_bin")
+        f.addRow("Programa adb", self.adb_path)
+        self.save_dir = FileEdit("dir", placeholder="Vídeos\\DTV", key="rec_out")
+        f.addRow("Pasta das gravações", self.save_dir)
+        self.port = self.spin(1, 65535, 8999)
+        self.port.setFixedWidth(120)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(self.port)
+        hl = QLabel("a página abre em 127.0.0.1 (só esta máquina)")
+        set_px(hl, 12)
+        tone(hl, 0.63)
+        row.addWidget(hl, 1)
+        f.addRow("Porta da página", row)
+        self.lan = QCheckBox("Permitir acesso pela rede local (com uso de usuário e senha)")
+        f.addRow("Rede local", self.lan)
+        self.lan_user = QLineEdit()
+        self.lan_user.setPlaceholderText("Usuário")
+        self.lan_pass = QLineEdit()
+        self.lan_pass.setEchoMode(QLineEdit.EchoMode.Password)
+        self.lan_pass.setPlaceholderText("Senha (mínimo 6 caracteres)")
+        lrow = QHBoxLayout()
+        lrow.setSpacing(12)
+        lrow.addWidget(self.lan_user, 1)
+        lrow.addWidget(self.lan_pass, 1)
+        f.addRow("Acesso na rede", lrow)
+        self.lan_hint = QLabel("")
+        self.lan_hint.setWordWrap(True)
+        set_px(self.lan_hint, 12)
+        tone(self.lan_hint, 0.63)
+        f.addRow("", self.lan_hint)
+        for w in (self.lan_user, self.lan_pass):
+            self.lan.toggled.connect(w.setEnabled)
+        self.lan.toggled.connect(lambda _on: self.refresh_lan_hint())
+        self.port.valueChanged.connect(lambda _v: self.refresh_lan_hint())
+        self.lan_user.setEnabled(False)
+        self.lan_pass.setEnabled(False)
+        self.winsw = FileEdit("open", filters="WinSW (*.exe)", placeholder="Opcional: já é baixado sozinho ao instalar o serviço", key="winsw_bin")
+        f.addRow("WinSW", self.winsw)
+        save = QPushButton("Salvar configuração")
+        save.clicked.connect(lambda: self.save_cfg())
+        g.body.addWidget(save, 0, Qt.AlignmentFlag.AlignLeft)
+
+        steps = CardBox("Estado")
+        steps.body.setSpacing(4)
+        self.rows = [StepRow(i + 1, t) for i, t in enumerate(self.STEPS)]
+        for r in self.rows:
+            steps.body.addWidget(r)
+        top = QHBoxLayout()
+        top.setSpacing(16)
+        top.addWidget(g, 1)
+        top.addWidget(steps, 1)
+        lay.addLayout(top)
+
+        dev = CardBox("Aparelho")
+        self.open_on_start = QCheckBox("Abrir o app DTV+ na TV quando o servidor iniciar")
+        self.open_on_start.setChecked(True)
+        self.open_on_start.toggled.connect(lambda on: self.ctl.run_cli(["config", "set", f"open_app_on_start={'true' if on else 'false'}"], lambda c, o, e: None))
+        dev.body.addWidget(self.open_on_start)
+        drow = QHBoxLayout()
+        self.btn_open_app = QPushButton("Abrir app DTV+ agora")
+        self.btn_open_app.setToolTip("Acorda a TV e traz o app DTV+ para a frente (adb shell am start)")
+        self.btn_open_app.clicked.connect(lambda: self.tv_action("open-app", "Abrindo o app DTV+ na TV…", "App DTV+ aberto."))
+        self.btn_reboot = QPushButton("Reiniciar aparelho…")
+        self.btn_reboot.setToolTip("adb reboot. Não é feito durante uma gravação.")
+        self.btn_reboot.clicked.connect(self.reboot_tv)
+        drow.addWidget(self.btn_open_app)
+        drow.addWidget(self.btn_reboot)
+        drow.addStretch(1)
+        dev.body.addLayout(drow)
+        lay.addWidget(dev)
+
+        svc = CardBox("Serviço do Windows (WinSW)")
+        lb = muted_label("Roda o servidor sempre que o Windows inicia, na conta local do sistema. "
+                         "Ao instalar, o Windows pede a permissão de administrador. O WinSW é necessário e é baixado automaticamente." if self.IS_WIN else "O serviço do Windows só existe no Windows. No Linux, rode `python -m dtv_rec serve` pelo systemd.")
+        lb.setWordWrap(True)
+        svc.body.addWidget(lb)
+        brow = QHBoxLayout()
+        self.svc_btns = {}
+        for key, text in (("fetch", "Baixar WinSW"), ("install", "Instalar serviço"), ("start", "Iniciar"), ("stop", "Parar"), ("uninstall", "Remover")):
+            b = QPushButton(text)
+            b.setEnabled(self.IS_WIN)
+            b.clicked.connect(lambda _=False, k=key: self.service(k))
+            brow.addWidget(b)
+            self.svc_btns[key] = b
+        brow.addStretch(1)
+        svc.body.addLayout(brow)
+        lay.addWidget(svc)
+
+        self.srv_btn = self.primary("Iniciar servidor", self.toggle_server, default=False)
+        self.open_btn = QPushButton("Abrir a página")
+        self.open_btn.clicked.connect(self.open_page)
+        self.secondary(self.open_btn)
+        self.timer = QTimer(self, interval=2000)
+        self.timer.timeout.connect(self.tick)
+        self.load_cfg()
+
+    # ── configuração (o arquivo é do dtv_rec; a GUI só lê e grava por `config show/set`) ──
+    def load_cfg(self):
+        def done(code, out, err):
+            try:
+                self.cfg = json.loads(out)
+            except ValueError:
+                self.msg.setText("Não consegui ler a configuração do servidor: " + (err.strip()[:160] or f"código {code}"))
+                return
+            c = self.cfg
+            self.device.setText(c.get("device") or QSettings().value("adb/device", "", str))        # sugere o aparelho da página Acesso via ADB
+            self.adb_path.setText(c.get("adb") or "")
+            self.save_dir.setText(c.get("save_dir") or "")
+            self.port.setValue(int(c.get("port", 8999)))
+            self.open_on_start.blockSignals(True)
+            self.open_on_start.setChecked(bool(c.get("open_app_on_start", True)))
+            self.open_on_start.blockSignals(False)
+            self.winsw.setText(c.get("winsw") or "")
+            self.lan.setChecked(bool(c.get("lan", False)))
+            self.lan_user.setText(c.get("lan_user") or "")
+            self.lan_pass.clear()
+            self.lan_pass.setPlaceholderText("Senha já definida (deixe em branco para manter)" if c.get("lan_password_set") else "Senha (mínimo 6 caracteres)")
+            self.refresh_lan_hint()
+            self.ctl.port = self.port.value()
+        self.ctl.run_cli(["config", "show"], done)
+
+    def refresh_lan_hint(self):
+        if not self.lan.isChecked():
+            self.lan_hint.setText("Desligado: só esta máquina acessa a página.")
+            return
+        ip = "<ip desta máquina>"
+        for probe in (_udp_local_ip, lambda: socket.gethostbyname(socket.gethostname())):
+            try:
+                cand = probe()
+            except OSError:
+                continue
+            if cand and not cand.startswith("127."):
+                ip = cand
+                break
+        self.lan_hint.setText(f"Acesse pelo endereço http://{ip}:{self.port.value()} (reinicie o servidor/serviço após configuração)")
+
+    def save_cfg(self, then=None):
+        pairs = [f"device={self.device.text().strip()}", f"adb={self.adb_path.text()}", f"save_dir={self.save_dir.text()}", f"port={self.port.value()}",
+                 f"winsw={self.winsw.text()}", f"lan_user={self.lan_user.text().strip()}"]
+        new_pw = self.lan_pass.text()
+        if self.lan.isChecked():
+            if not self.lan_user.text().strip():
+                self.msg.setText("Rede local: informe o usuário.")
+                return
+            if not new_pw and not self.cfg.get("lan_password_set"):
+                self.msg.setText("Rede local: informe a senha.")
+                return
+            if new_pw and len(new_pw) < 6:
+                self.msg.setText("Rede local: a senha precisa de pelo menos 6 caracteres.")
+                return
+        pairs.append(f"lan={'true' if self.lan.isChecked() else 'false'}")
+        lan_changed = bool(self.lan.isChecked() != bool(self.cfg.get("lan", False)) or (self.lan.isChecked() and (new_pw or self.lan_user.text().strip() != (self.cfg.get("lan_user") or ""))))
+
+        def done(code, out, err):
+            if code != 0:
+                self.msg.setText("Configuração não salva: " + (err.strip()[:200] or f"código {code}"))
+                return
+            if new_pw:
+                def pw_done(c2, o2, e2):
+                    if c2 != 0:
+                        self.msg.setText("Senha da rede local não salva: " + (e2.strip()[:200] or f"código {c2}"))
+                        return
+                    self.lan_pass.clear()
+                    self.cfg["lan_password_set"] = True
+                    finish()
+                return self.ctl.run_cli(["config", "set", "lan_password=-"], pw_done, stdin_text=new_pw)
+            finish()
+
+        def finish():
+            self.cfg["lan"] = self.lan.isChecked()
+            self.cfg["lan_user"] = self.lan_user.text().strip()
+            self.ctl.port = self.port.value()
+            restart = self.server_up and (self.cfg.get("port") != self.port.value() or lan_changed)
+            self.msg.setText("Configuração salva." + (" Reinicie o servidor (ou o serviço) para aplicar." if restart else ""))
+            self.cfg["port"] = self.port.value()
+            self._t_check = 0.0
+            if then:
+                then()
+        self.ctl.run_cli(["config", "set"] + pairs, done)
+
+    # ── servidor ──
+    def toggle_server(self):
+        if self.ctl.running():
+            self.msg.setText("Parando e empacotando as gravações em andamento…")
+            self.ctl.stop()
+        elif self.server_up:
+            self.msg.setText("Já há um servidor rodando nessa porta (serviço ou outra janela).")
+        else:
+            self._starting = True
+            self.save_cfg(then=self._start_now)
+
+    def _start_now(self):
+        self.ctl.start()
+        self.msg.setText(f"Servidor iniciado em http://127.0.0.1:{self.ctl.port}")
+        self.tick()
+
+    def on_exit(self, code):
+        self._starting = False
+        self.msg.setText("Servidor parado." if code == 0 else f"O servidor terminou com erro (código {code}). Veja a porta e a configuração.")
+        self.tick()
+
+    def open_page(self):
+        QDesktopServices.openUrl(QUrl(f"http://127.0.0.1:{self.ctl.port}/"))
+
+    # ── estado ──
+    def showEvent(self, e):
+        super().showEvent(e)
+        self.timer.start()
+        self.tick()
+
+    def hideEvent(self, e):
+        super().hideEvent(e)
+        self.timer.stop()
+
+    def tick(self):
+        self.ctl.poll()
+        now = time.time()
+        if self.IS_WIN and now - self._t_svc > 10:
+            self._t_svc = now
+            self.ctl.run_cli(["service", "status"], self.on_service_status)
+
+    def on_status(self, st):
+        self.server_up = st is not None
+        mine = self.ctl.running()
+        self.srv_btn.setText("Parar servidor" if mine else "Iniciar servidor")
+        self.srv_btn.setEnabled(mine or not self.server_up)
+        self.open_btn.setEnabled(self.server_up)
+        if st is not None:
+            n = len(st.get("runs", []))
+            who = "iniciado por esta janela" if mine else "rodando fora desta janela (serviço ou outro processo)"
+            self.rows[4].set(StatusIcon.DONE, f"Rodando em http://127.0.0.1:{st.get('port', self.ctl.port)} · {who}" + (f" · {n} gravação(ões) ativa(s)" if n else ""))
+            self.apply_link(st.get("link") or {})
+        else:
+            self.rows[4].set(StatusIcon.PENDING, "Parado")
+            now = time.time()
+            if now - self._t_check > 15:                  # sem servidor, a GUI mesma garante o adb e o forward (com servidor, é o vigia dele)
+                self._t_check = now
+                self.ctl.run_cli(["check", "--json"], self.on_check)
+
+    def on_check(self, code, out, err):
+        try:
+            self.apply_link(json.loads(out))
+        except ValueError:
+            self.rows[0].set(StatusIcon.ERROR, err.strip()[:160] or "Não consegui verificar o adb.")
+
+    def apply_link(self, l: dict):
+        R, D, E, P = self.rows, StatusIcon.DONE, StatusIcon.ERROR, StatusIcon.PENDING
+        R[0].set(D if l.get("adb") else E, "" if l.get("adb") else "adb não encontrado: instale o platform-tools ou informe o programa")
+        dev = l.get("device") or ""
+        if not dev:
+            R[1].set(E, "Informe o aparelho na configuração")
+        else:
+            R[1].set(D if l.get("connected") else E, dev if l.get("connected") else (l.get("message") or "Não conectado"))
+        port = l.get("api_port", 44642)
+        R[2].set(D if l.get("forward") else (E if l.get("connected") else P), f"tcp:{port}" if l.get("forward") else "")
+        R[3].set(D if l.get("api") else (E if l.get("forward") else P), "" if l.get("api") else (l.get("message") or "Abra o app DTV+ na TV (o servidor abre sozinho ao gravar)"))
+
+    def on_service_status(self, code, out, err):
+        s = (out or "").strip()
+        txt = {"absent": ("Não instalado", StatusIcon.PENDING), "running": ("Em execução", StatusIcon.DONE), "stopped": ("Instalado, parado", StatusIcon.SKIPPED),
+               "starting": ("Iniciando…", StatusIcon.RUNNING), "stopping": ("Parando…", StatusIcon.RUNNING)}.get(s, (s or "Desconhecido", StatusIcon.PENDING))
+        self.rows[5].set(txt[1], txt[0])
+        for k, b in self.svc_btns.items():
+            b.setEnabled(self.IS_WIN and {"fetch": True, "install": s == "absent", "uninstall": s != "absent" and s != "", "start": s in ("stopped", "other"),
+                                          "stop": s in ("running", "starting", "other")}[k])
+
+    def tv_action(self, action, doing, done_msg):
+        self.msg.setText(doing)
+
+        def done(code, out, err):
+            self.msg.setText(done_msg if code == 0 else f"Não deu certo: {(err or out).strip()[:240]}")
+        self.ctl.tv_action(action, done)
+
+    def reboot_tv(self):
+        if QMessageBox.question(self, "Reiniciar aparelho", "Enviar adb reboot para a TV agora? Ela fica indisponível por alguns minutos.") != QMessageBox.StandardButton.Yes:
+            return
+        self.tv_action("reboot", "Enviando adb reboot…", "Comando enviado. A TV reinicia e o servidor reconecta sozinho.")
+
+    def ask_credentials(self):
+        """Conta e senha do Windows com que o serviço vai rodar. O WinSW não tem janela própria para isso."""
+        d = QDialog(self)
+        d.setWindowTitle("Conta do serviço")
+        form = QFormLayout(d)
+        note = QLabel("O serviço roda com a sua conta local do Windows (a chave do adb e as pastas de gravação são suas).\n"
+                      "A senha vai direto ao instalador e não é gravada em arquivo.")
+        note.setWordWrap(True)
+        form.addRow(note)
+        user = QLineEdit(f".\\{os.environ.get('USERNAME', '')}")          # só conta local: não se edita
+        user.setReadOnly(True)
+        pwd = QLineEdit()
+        pwd.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("Conta", user)
+        form.addRow("Senha", pwd)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(d.accept)
+        bb.rejected.connect(d.reject)
+        form.addRow(bb)
+        pwd.setFocus()
+        if d.exec() != QDialog.DialogCode.Accepted:
+            return None
+        if not pwd.text():
+            QMessageBox.warning(self, "Conta do serviço", "Informe a senha da conta.")
+            return None
+        return user.text().strip(), pwd.text()
+
+    def service(self, action):
+        def done(code, out, err):
+            text = (out + "\n" + err).strip()
+            self.msg.setText(f"Serviço: {action} concluído." if code == 0 else f"Serviço: {action} falhou. {text[-240:]}")
+            self._t_svc = 0.0
+            self.tick()
+        if action == "fetch":
+            self.msg.setText("Baixando o WinSW…")
+            return self.ctl.run_cli(["service", "fetch"], done)
+        if action == "install":
+            self.msg.setText("Instalando o serviço… confirme a janela de permissão do Windows.")
+            return self.save_cfg(then=lambda: self.ctl.run_cli(["service", "install"], done))
+        self.msg.setText(f"Serviço: {action}… confirme a janela de permissão do Windows, se aparecer.")
+        self.ctl.run_cli(["service", action], done)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -3067,7 +3427,7 @@ class MainWindow(QMainWindow):
             page = cls(self)
             self.pages[key] = page
             idx = self.stack.addWidget(page)
-            it = QListWidgetItem(cls.title)
+            it = QListWidgetItem(getattr(cls, "nav_title", cls.title))
             lst, table = (self.nav_bottom, self._nav_bottom_page) if key == "tools" else (self.nav, self._nav_page)
             lst.addItem(it)
             self._nav_icons[key] = it
@@ -3077,6 +3437,8 @@ class MainWindow(QMainWindow):
         add("adb", AdbPage)
         add("dash", DashPage)
         add("recover", RecoverPage)
+        section("Servidor")
+        add("rec", RecPage)
         section("Edição")
         add("frame", FramePage)
         add("cut", CutPage)
