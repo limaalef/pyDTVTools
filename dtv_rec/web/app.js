@@ -422,7 +422,7 @@ document.addEventListener('click', async ev => {
     if (act === 'fn-default') { $('#c-fn').value = DEFAULT_NAME; return updateNamePreview(); }
     if (act === 'verify') {
       const r = await api('history/verify', 'POST', {});
-      S.verifyOut = `${r.verificadas} gravação(ões) conferida(s); ${r.removidas} removida(s) da lista porque o arquivo não existe mais.`;
+      S.verifyOut = `${r.verificadas} gravação(ões) conferida(s); ${r.sem_arquivo} removida(s) porque o arquivo não existe mais e ${r.orfas} órfã(s) sem arquivo (falhas, interrompidas…).`;
       $('#verify-out').textContent = S.verifyOut; S.sig.his = ''; return loadHistory();
     }
     if (act === 'theme') { S.theme = b.dataset.th; localStorage.setItem('dtv_theme', S.theme); applyTheme(); return renderCfg(); }

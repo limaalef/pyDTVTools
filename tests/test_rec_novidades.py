@@ -366,3 +366,33 @@ const out = [db(12453), db(24153), db(-2000), db(null), db('x'), meter(63).inclu
 console.log(JSON.stringify(out));"""
     r = subprocess.run(["node", "-e", script], capture_output=True, text=True)
     assert json.loads(r.stdout) == ["12,5 dB", "24,2 dB", "-2,0 dB", "—", "—", True, True, True, "—"]
+
+
+# ───────────── verificar a lista de gravações ─────────────
+def test_verify_history_removes_missing_files_and_orphans(env, tmp_path):
+    eng, clock, tv, store, _ = env
+    ok = tmp_path / "ok.mp4"
+    ok.write_bytes(b"x")
+    base = {"nome": "P", "canal_nome": "Globo", "inicio": "2026-12-01T19:00:00", "fim": "2026-12-01T19:30:00", "duracao_s": 1800, "mensagem": ""}
+    store.add_history(dict(base, id="ok", estado="done", arquivo=str(ok)))
+    store.add_history(dict(base, id="sumiu", estado="done", arquivo=str(tmp_path / "nao_existe.mp4")))
+    store.add_history(dict(base, id="falhou", estado="failed", arquivo=""))
+    store.add_history(dict(base, id="interrompida", estado="interrupted"))                       # sem o campo arquivo
+    store.add_history(dict(base, id="perdida", estado="missed", arquivo=""))
+    r = eng.verify_history()
+    assert r == {"verificadas": 2, "removidas": 4, "sem_arquivo": 1, "orfas": 3, "restantes": 1}
+    assert [h["id"] for h in store.history()] == ["ok"]
+    assert eng.verify_history()["removidas"] == 0                                               # repetir não muda nada
+
+
+def test_verify_history_endpoint_reports_orphans(tmp_path):
+    app = _app(tmp_path, lan=False)
+    app.store.add_history({"id": "x1", "nome": "P", "estado": "failed", "arquivo": "", "inicio": "2026-12-01T19:00:00", "fim": "2026-12-01T19:01:00"})
+    srv = make_server(app, 0)
+    serve_in_thread(srv)
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/api/history/verify", b"{}", {"Content-Type": "application/json"}, method="POST")
+        got = json.loads(urllib.request.urlopen(req, timeout=5).read())
+        assert got["orfas"] == 1 and got["removidas"] == 1 and app.store.history() == []
+    finally:
+        srv.shutdown()

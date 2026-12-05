@@ -657,15 +657,18 @@ class Engine:
 
     # ───────────── gravações no disco ─────────────
     def verify_history(self) -> dict:
-        """Confere se os arquivos das gravações ainda existem na pasta; as que sumiram saem da lista."""
+        """Confere a lista de gravações: as que têm arquivo saem se ele sumiu da pasta; as órfãs (falha, interrompida, perdida... sem arquivo
+        nenhum) também saem, porque não há o que conferir nem o que abrir."""
         hist = self.store.history()
-        checked, gone = 0, []
+        checked, gone, orphans = 0, [], []
         for h in hist:
             f = h.get("arquivo")
             if f:
                 checked += 1
                 if not os.path.isfile(f):
                     gone.append(h.get("id"))
-        removed = self.store.remove_history(gone)
-        self.log(f"gravações verificadas: {checked}, removidas da lista: {removed}")
-        return {"verificadas": checked, "removidas": removed, "restantes": len(hist) - removed}
+            else:
+                orphans.append(h.get("id"))
+        removed = self.store.remove_history(gone + orphans)
+        self.log(f"gravações verificadas: {checked}; removidas da lista: {len(gone)} sem arquivo na pasta e {len(orphans)} órfãs (sem arquivo)")
+        return {"verificadas": checked, "removidas": removed, "sem_arquivo": len(gone), "orfas": len(orphans), "restantes": len(hist) - removed}
