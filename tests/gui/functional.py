@@ -329,6 +329,10 @@ def dark_pal():
 check("páginas sem fundo próprio (deixam o Mica aparecer)", all(not pg.body.autoFillBackground() and not pg.scroll.viewport().autoFillBackground() for pg in w.pages.values()))
 for key in ("dark", "light", "dark", "light"):
     app.setPalette(dark_pal() if key == "dark" else app.style().standardPalette()); wait(250)
+    # a troca de ícones roda num QTimer após o PaletteChange: em máquina lenta (CI) 250 ms fixos não bastam; espera o estado esperado, sem depender de sorte
+    for _ in range(100):
+        if (icon_rgb() > 128) == (key == "dark"): break
+        wait(50)
     check(f"ícone acompanha o tema forçado ({key})", (icon_rgb() > 128) == (key == "dark"))
 w.close()
 

@@ -584,3 +584,67 @@ def test_media_port_config_is_validated(tmp_path):
     assert cfg["media_port"] == 38983
     with pytest.raises(ValueError):
         cfg.update({"media_port": 70000})
+
+
+# ───────────── EPG: detalhes do programa e logo do canal ─────────────
+def test_logo_path_only_accepts_the_tv_api():
+    from dtv_rec.tv import logo_path
+    ok = "/internal/bootstrap-app/icon/a.png"
+    assert logo_path({"channelLogo": ok}) == ok
+    assert logo_path({"channelLogo": "http://127.0.0.1:44642" + ok + "?v=2"}) == ok + "?v=2"
+    assert logo_path({"layers": {"core": {"channelImage": "http://localhost:1" + ok}}}) == ok          # também no core e sob outro nome
+    assert logo_path({"someIconUrl": ok}) == ok
+    for bad in ("file:///android_asset/x.svg", "http://evil.example" + ok, "/etc/passwd", "/internal/../x", "/internal//x", "", None, 5):
+        assert logo_path({"channelLogo": bad}) == ""
+
+
+def test_channels_expose_only_the_logo_path_not_technical_data(rig):
+    tv, fake, _ = rig
+    tv.launch_app()
+    by = {c["id"]: c for c in tv.channels()}
+    assert by["urn:tv30:globospo"]["logo"] == "/internal/bootstrap-app/icon/globo.png"
+    assert "info" not in by["urn:tv30:globospo"]
+    assert by["urn:tv30:outro"]["logo"] == ""                       # file:///android_asset não é alcançável
+
+
+def test_epg_keeps_every_field_the_tv_sends(rig):
+    tv, fake, cfg = rig
+    tv.launch_app()
+    p = Engine._epg_keep(fake.programs[1])
+    assert p["genre"] == "Esporte" and p["audioLanguage"] == "por" and "empty" not in p and "nothing" not in p
+    assert p["programName"] == "Programa no ar" and p["synopsis"]
+    assert Engine._epg_keep({"id": "1", "x": 1})["x"] == 1
+    assert "big" not in Engine._epg_keep({"id": "1", "big": "y" * 5000})
+
+
+def test_epg_output_has_the_extra_fields(env, tmp_path):
+    eng, clock, tv, store, _ = env
+    clock.at("2026-12-01 10:00:00")
+    _epg(eng, store, [("P1", "2026-12-01 14:00", "2026-12-01 15:30")])
+    data = store.epg()
+    data["servicos"]["urn:g"][0]["genre"] = "Esporte"
+    store.set_epg(data)
+    got = eng.epg("urn:g")["programas"][0]
+    assert got["extra"] == {"genre": "Esporte"}
+
+
+def test_logo_endpoint_serves_image_caches_and_404s_otherwise(tmp_path):
+    adb = F.make_adb(tmp_path / "adb")
+    fake = F.FakeTv(tmp_path / "adb", select_delay=0.1)
+    fake.set_epg(datetime.now())
+    port = fake.start()
+    (tmp_path / "adb" / "app_open").write_text("1")
+    cfg = Config(tmp_path / "c.json")
+    cfg.update({"device": "192.168.0.20", "adb": adb, "api_port": port, "save_dir": str(tmp_path / "out")})
+    eng = Engine(cfg, Store(tmp_path / "state.json"), tv=Tv(cfg))
+    try:
+        data, ctype = eng.channel_logo("urn:tv30:globospo")
+        assert ctype == "image/png" and data == F.PNG
+        fake.stop()                                               # TV sumiu: a logo já guardada continua saindo
+        assert eng.channel_logo("urn:tv30:globospo")[0] == F.PNG
+        with pytest.raises(KeyError):
+            eng.channel_logo("urn:tv30:outro")                   # sem logo alcançável
+        with pytest.raises(KeyError):
+            eng.channel_logo("urn:nao-existe")
+    finally:
+        fake.stop()

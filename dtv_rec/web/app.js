@@ -146,8 +146,8 @@ function renderEpg() {
       g.items.map(([p, i]) => {
         const chip = p.estado === 'rec' ? '<span class="st rec">Gravando</span>' : p.estado === 'sch' ? '<span class="st sch">Agendado</span>' : '';
         const btn = p.estado ? '' : `<button class="btn sm" data-act="epg-rec" data-i="${i}">Gravar</button>`;
-        return `<tr class="r${p.estado === 'rec' ? ' rec' : ''}"${open ? '' : ' hidden'}><td class="w1 tt">${hm(p.ini)}</td><td class="w1 mu">${p.duracao_min} min</td>
-<td><div class="tt">${esc(p.nome)}${rating(p.classificacao)}</div><div class="sy clamp">${esc(p.sinopse)}</div></td><td class="w1">${chip}${btn}</td></tr>`;
+        return `<tr class="r clk${p.estado === 'rec' ? ' rec' : ''}" data-act="epg-info" data-i="${i}"${open ? '' : ' hidden'}><td class="w1 tt">${hm(p.ini)}</td><td class="w1 mu">${p.duracao_min} min</td>
+<td><div class="tt"><button class="lnk" data-act="epg-info" data-i="${i}" title="Ver detalhes do programa">${esc(p.nome)}</button>${rating(p.classificacao)}</div><div class="sy clamp">${esc(p.sinopse)}</div></td><td class="w1">${chip}${btn}</td></tr>`;
       }).join('') + '</tbody>';
   }).join('');
   let main;
@@ -324,6 +324,31 @@ ${tracks ? `<table class="t"><thead><tr><th>Trilha</th><th>Segmentos</th><th>Vel
 <p class="small" style="margin:14px 0 0">Pasta: ${esc(S.status.save_dir)}</p></div>
 <div class="ft">${r.state === 'recording' ? `<span style="flex:1"></span><button class="btn dng" data-act="stop" data-run="${r.id}">Parar e empacotar</button>` : ''}</div></div></div>`;
 }
+// detalhes de um programa do EPG: tudo o que a TV informa, com a logo do canal
+const TECH_KEY = /(^|[a-z])(id|ids|uid|guid|crid|uri|url|link|href|icon|image|logo|service|flag|hash|key|token)$|^id|service|crid|uri|url/i;
+const humanKey = k => cap(String(k).replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/[_-]+/g, ' ').toLowerCase());
+const showVal = v => (typeof v === 'boolean' ? (v ? 'sim' : 'não') : typeof v === 'object' ? JSON.stringify(v) : String(v));
+function infoRows(obj) {
+  return Object.entries(obj || {}).map(([k, v]) => `<tr><td class="l">${esc(humanKey(k))}</td><td>${esc(showVal(v))}</td></tr>`).join('');
+}
+function renderProgramModal(p) {
+  const ch = S.channels.find(c => c.id === S.epgCh) || {};
+  const inicial = esc((ch.nome || '?').trim().slice(0, 2).toUpperCase());
+  const logo = ch.logo ? `<img class="chlogo" src="/api/logo?canal=${encodeURIComponent(S.epgCh)}" alt="" onerror="this.outerHTML='<span class=&quot;chlogo ph&quot;>${inicial}</span>'">` : `<span class="chlogo ph">${inicial}</span>`;
+  const estado = p.estado === 'rec' ? '<span class="st rec">Gravando</span>' : p.estado === 'sch' ? '<span class="st sch">Agendado</span>' : '<span class="small">Não agendado</span>';
+  const [yy, mm, dd] = p.ini.slice(0, 10).split('-').map(Number), dia = `${DIAS_LONGO[new Date(yy, mm - 1, dd).getDay()].slice(0, 3)}, ${pad(dd)}/${pad(mm)}`;
+  const rows = infoRows(Object.fromEntries(Object.entries(p.extra || {}).filter(([k, v]) => !TECH_KEY.test(k) && !/^(https?|file|bcast|urn):/i.test(String(v)))));
+  $('#modal').innerHTML = `<div class="ov"><div class="dlg" role="dialog" aria-modal="true" aria-labelledby="p-t" style="max-width:680px">
+<div class="hd"><div style="display:flex;align-items:center;gap:14px;min-width:0">${logo}<div style="min-width:0"><h2 id="p-t">${esc(p.nome)}${rating(p.classificacao)}</h2><div class="small">${esc(ch.nome || '')}${ch.numero ? ' · ' + esc(ch.numero) : ''}</div></div></div><button class="x" data-act="close" aria-label="Fechar">×</button></div>
+<div class="bd"><div class="k4"><div><span class="l">Dia</span><b>${esc(dia)}</b></div><div><span class="l">Início</span><b>${hm(p.ini)}</b></div><div><span class="l">Fim</span><b>${hm(p.fim)}</b></div><div><span class="l">Duração</span><b>${p.duracao_min} min</b></div></div>
+<div style="margin:14px 0 4px">${estado}</div>
+<h3 style="margin:16px 0 6px;font-size:13px;text-transform:uppercase;letter-spacing:.5px;color:var(--mu)">Sinopse</h3>
+<p class="sinopse">${p.sinopse ? esc(p.sinopse) : '<span class="small">A TV não enviou sinopse para este programa.</span>'}</p>
+${rows ? `<h3 style="margin:16px 0 6px;font-size:13px;text-transform:uppercase;letter-spacing:.5px;color:var(--mu)">Mais detalhes</h3>
+<table class="t info"><tbody>${rows}</tbody></table>` : ''}</div>
+<div class="ft"><span style="flex:1"></span>${p.estado ? '' : `<button class="btn" data-act="epg-rec-m">Gravar</button>`}<button class="btn sec" data-act="close">Fechar</button></div></div></div>`;
+  S.modal = 'program'; S.progModal = p;
+}
 function closeModal() { S.modal = null; $('#modal').innerHTML = ''; }
 
 // ───────────── dados e ciclo ─────────────
@@ -409,8 +434,10 @@ document.addEventListener('click', async ev => {
       localStorage.setItem('dtv_epg_collapsed', JSON.stringify([...S.collapsed])); return renderEpg();
     }
     if (act === 'epg-refresh') { toast('Buscando o EPG na TV…'); await api('epg/refresh', 'POST', {}); await loadEpg(); await tick(); if (S.view === 'e') renderEpg(); else if (S.view === 'c') renderCfg(); return toast('EPG atualizado.'); }
-    if (act === 'epg-rec') {
-      const p = S.epg.programas[+b.dataset.i], ch = S.channels.find(c => c.id === S.epgCh);
+    if (act === 'epg-info') { const p = S.epg && S.epg.programas[+b.dataset.i]; return p && renderProgramModal(p); }
+    if (act === 'epg-rec' || act === 'epg-rec-m') {
+      closeModal();
+      const p = act === 'epg-rec-m' ? S.progModal : S.epg.programas[+b.dataset.i], ch = S.channels.find(c => c.id === S.epgCh);
       return newSchedule({ nome: p.nome, canal_id: S.epgCh, canal_nome: ch ? ch.nome : '', canal_numero: ch ? ch.numero : '', data: p.ini.slice(0, 10), ini: hm(p.ini), fim: hm(p.fim), epg_id: p.id });
     }
     if (act === 'save-rec') {

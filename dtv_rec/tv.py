@@ -112,6 +112,33 @@ def flatten(items):
     return out
 
 
+LOGO_KEYS = ("channelLogo", "channelImage", "logo", "icon", "image")
+_LOGO_RE = re.compile(r"logo|icon|image", re.I)
+
+
+def _local_api_path(url: str) -> str:
+    """Só endereços da própria API da TV (/internal/...): vale caminho relativo ou http em 127.0.0.1/localhost; file:, outros hosts e o resto não."""
+    if not isinstance(url, str) or not url.strip():
+        return ""
+    url = url.strip()
+    if url.startswith("/"):
+        path = url
+    else:
+        u = urllib.parse.urlparse(url)
+        if u.scheme not in ("http", "https") or (u.hostname or "").lower() not in ("127.0.0.1", "localhost"):
+            return ""
+        path = u.path + (("?" + u.query) if u.query else "")
+    return path if path.startswith("/internal/") and ".." not in path and "\\" not in path and "//" not in path else ""
+
+
+def logo_path(svc: dict) -> str:
+    """Caminho (na API da TV) da logo do canal, ou "" quando ela não é alcançável (ex.: file:///android_asset/…)."""
+    core = (svc.get("layers") or {}).get("core") or {}
+    cands = [svc.get(k) for k in LOGO_KEYS] + [core.get(k) for k in LOGO_KEYS]
+    cands += [v for src in (svc, core) for k, v in src.items() if _LOGO_RE.search(k) and k not in LOGO_KEYS]
+    return next((p for p in map(_local_api_path, cands) if p), "")
+
+
 class Tv:
     def __init__(self, cfg):
         self.media_remote = {}            # porta local -> porta do MPD na TV, como o forward ficou da última vez
@@ -331,8 +358,23 @@ class Tv:
             core = c["layers"]["core"]
             major, minor = c.get("majorChannelNo") or 0, c.get("minorChannelNo") or 0
             out.append({"id": core["globalServiceID"], "nome": c.get("channelName") or core["globalServiceID"],
-                        "numero": f"{major}.{minor}" if (major or minor) else "", "indice": c.get("channelIndex")})
+                        "numero": f"{major}.{minor}" if (major or minor) else "", "indice": c.get("channelIndex"),
+                        "logo": logo_path(c)})
         return out
+
+    def get_bytes(self, path: str, timeout: int = 10, limit: int = 2_000_000) -> tuple[bytes, str]:
+        """Baixa um arquivo da API da TV (ex.: a logo do canal). Devolve (corpo, Content-Type)."""
+        try:
+            with urllib.request.urlopen(self.base + path, timeout=timeout) as resp:
+                data = resp.read(limit + 1)
+                ctype = resp.headers.get_content_type()
+        except urllib.error.HTTPError as e:
+            raise TvError(f"A TV respondeu {e.code} em {path}") from None
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            raise TvError(f"Sem resposta da API da TV ({getattr(e, 'reason', e)})") from None
+        if len(data) > limit:
+            raise TvError("Arquivo grande demais.")
+        return data, ctype
 
     def current(self) -> dict:
         d = self.get("/internal/current-service", timeout=5)

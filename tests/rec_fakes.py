@@ -102,6 +102,9 @@ def z(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+PNG = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000001e221bc330000000049454e44ae426082")
+
+
 class FakeTv:
     """A API interna do player (/internal/...), com a TV 'aberta' só depois que o adb falso roda `am start`."""
 
@@ -118,8 +121,9 @@ class FakeTv:
             {"channelName": "TV BRASIL", "majorChannelNo": 1, "minorChannelNo": 1, "channelIndex": 2, "isTv2x": True,
              "layers": {"core": {"globalServiceID": "urn:tv2x:3e7:3e7:38.01.01:7ce0", "freqMhz": 617, "videoUrl": ""}}},
             {"channelName": "Globo DTV+", "majorChannelNo": 5, "minorChannelNo": 1, "channelIndex": 13, "isTv2x": False,
+             "channelLogo": "/internal/bootstrap-app/icon/globo.png", "category": "Esporte",
              "layers": {"core": {"globalServiceID": "urn:tv30:globospo", "llsGroupId": 0, "freqMhz": 277, "videoUrl": ""}}},
-            {"channelName": "Outro DTV+", "majorChannelNo": 6, "minorChannelNo": 1, "channelIndex": 14, "isTv2x": False,
+            {"channelName": "Outro DTV+", "majorChannelNo": 6, "minorChannelNo": 1, "channelIndex": 14, "isTv2x": False, "channelLogo": "file:///android_asset/outro.svg",
              "layers": {"core": {"globalServiceID": "urn:tv30:outro", "llsGroupId": 0, "freqMhz": 277, "videoUrl": ""}}},
         ]
         self.server = None
@@ -134,7 +138,7 @@ class FakeTv:
         def prog(i, nome, off, dur):
             ini = now + timedelta(minutes=off)
             return {"id": f"bcast://x/Content{i}", "programName": nome, "rating": "L", "dateTimeIni": z(ini),
-                    "dateTimeEnd": z(ini + timedelta(minutes=dur)), "synopsis": f"Sinopse de {nome}."}
+                    "dateTimeEnd": z(ini + timedelta(minutes=dur)), "synopsis": f"Sinopse de {nome}.", "genre": "Esporte", "audioLanguage": "por", "empty": "", "nothing": None}
         self.programs = [prog(34, "Programa encerrado", -65, 45), prog(35, "Programa no ar", -20, 45), prog(36, "Programa seguinte", 25, 30)]
 
     def start(self, port: int = 0) -> int:
@@ -157,6 +161,12 @@ class FakeTv:
                 q = {k: v[0] for k, v in parse_qs(u.query).items()}
                 if not tv.app_open():
                     return self.send(503, {"error": "app fechado"})
+                if u.path == "/internal/bootstrap-app/icon/globo.png":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(PNG)))
+                    self.end_headers()
+                    return self.wfile.write(PNG)
                 if u.path == "/internal/service-list":
                     return self.send(200, [tv.channels[0], tv.channels[1], {"channelName": "Grupo", "children": [tv.channels[2], tv.channels[3]]}])
                 if u.path == "/internal/select-service":

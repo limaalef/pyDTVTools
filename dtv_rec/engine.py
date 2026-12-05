@@ -7,6 +7,7 @@ Cada ocorrência de agendamento vira uma Run:  waiting -> tuning -> ready -> rec
 """
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -50,6 +51,9 @@ class Run:
         self.logged = False
 
 
+LOGO_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml")
+
+
 class Engine:
     def __init__(self, cfg, store, tv, clock=datetime.now, capture_factory=Capture):
         self.cfg, self.store, self.tv, self.clock = cfg, store, tv, clock
@@ -62,6 +66,7 @@ class Engine:
         self._wake = threading.Event()
         self._threads: list = []
         self._cache: dict = {}
+        self._logos: dict = {}
         self.tune_traces: deque = deque(maxlen=20)       # últimas sintonias (com todos os passos), para investigar falhas
         self.epg_error = ""
         self.media_poll_s = 3                             # de quanto em quanto tempo o vigia confere a porta do MPD durante gravações
@@ -537,6 +542,25 @@ class Engine:
     def channels(self) -> list:
         return self.cached("channels", 60, self.tv.channels)
 
+    def channel_logo(self, channel_id: str) -> tuple[bytes, str]:
+        """Logo do canal, buscada na TV (só a API dela) e guardada em memória. KeyError: canal sem logo alcançável."""
+        ch = next((c for c in self.channels() if c["id"] == channel_id), None)
+        if not ch or not ch.get("logo"):
+            raise KeyError(channel_id)
+        path = ch["logo"]
+        hit = self._logos.get(path)
+        if hit is None:
+            data, ctype = self.tv.get_bytes(path)
+            if ctype not in LOGO_TYPES or not data:
+                self._logos[path] = hit = (b"", "")
+            else:
+                self._logos[path] = hit = (data, ctype)
+            if len(self._logos) > 300:
+                self._logos.pop(next(iter(self._logos)))
+        if not hit[0]:
+            raise KeyError(channel_id)
+        return hit
+
     def hardware(self) -> dict:
         d = {"link": self.link, "device": self.cfg["device"], "api_port": self.cfg["api_port"]}
         try:
@@ -552,6 +576,17 @@ class Engine:
         return datetime.fromisoformat(s.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
 
     # ───────────── EPG em cache (atualizada de tempos em tempos enquanto o servidor roda) ─────────────
+    EPG_BASE = ("id", "programName", "rating", "dateTimeIni", "dateTimeEnd", "synopsis")
+
+    @classmethod
+    def _epg_keep(cls, p: dict) -> dict:
+        """Guarda os campos de sempre e, além deles, tudo o mais que a TV informa do programa (valores enormes ficam de fora)."""
+        out = {k: p.get(k, "") for k in cls.EPG_BASE}
+        for k, v in p.items():
+            if k not in out and v not in ("", None, [], {}) and len(json.dumps(v, ensure_ascii=False)) <= 2000:
+                out[k] = v
+        return out
+
     def refresh_epg(self) -> dict:
         """Busca a EPG na TV e junta ao cache: o que a busca nova cobre substitui o antigo; o resto (programas futuros já conhecidos) fica."""
         with self._epg_lock:
@@ -566,7 +601,7 @@ class Engine:
                         self._local(p["dateTimeIni"]), self._local(p["dateTimeEnd"])
                     except (KeyError, ValueError):
                         continue
-                    new.append({k: p.get(k, "") for k in ("id", "programName", "rating", "dateTimeIni", "dateTimeEnd", "synopsis")})
+                    new.append(self._epg_keep(p))
                 if not gid or not new:
                     continue
                 lo = min(self._local(p["dateTimeIni"]) for p in new)
@@ -630,7 +665,8 @@ class Engine:
                     break
             out.append({"id": p.get("id", ""), "nome": p.get("programName", ""), "ini": iso(ini), "fim": iso(fim),
                         "duracao_min": round((fim - ini).total_seconds() / 60), "classificacao": p.get("rating", ""),
-                        "sinopse": p.get("synopsis", ""), "estado": estado})
+                        "sinopse": p.get("synopsis", ""), "estado": estado,
+                        "extra": {k: v for k, v in p.items() if k not in self.EPG_BASE and v not in ("", None, [], {})}})
         out.sort(key=lambda x: x["ini"])
         return {"programas": out, "atualizado": data.get("atualizado", ""), "horas": int(self.cfg["epg_horas"]), "erro": self.epg_error}
 

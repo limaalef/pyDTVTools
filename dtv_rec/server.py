@@ -201,6 +201,11 @@ def make_server(app: App, port: int | None = None) -> ThreadingHTTPServer:
                     if not cid:
                         raise ValueError("Informe o canal.")
                     return self.reply(200, e.epg(cid))
+                if path == "logo":
+                    cid = (q.get("canal") or [""])[0]
+                    data, ctype = e.channel_logo(cid)           # KeyError → 404 (a página mostra o marcador no lugar)
+                    return self.reply(200, data, ctype, {"Cache-Control": "private, max-age=3600",
+                                                         "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox"})
                 if path == "hardware":
                     return self.reply(200, e.hardware())
                 if path == "config":
