@@ -41,6 +41,8 @@ h1{font-size:26px}
 .dot{width:8px;height:8px;border-radius:50%;background:#4ccf95;display:inline-block;flex:none}
 .dot.bad{background:#ff6b57}.dot.warn{background:#f5b94a}
 .page{max-width:1240px;margin:0 auto;padding:20px 20px 56px}
+.page-title{display:flex;align-items:baseline;gap:10px;margin-bottom:14px}
+.title-button{align-items:center;justify-content:space-between;flex-wrap:wrap;}
 
 /* botões e campos */
 .btn{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:0 16px;border-radius:10px;border:1px solid var(--ac);background:var(--ac);color:var(--on);font-weight:700;font-size:12.5px;cursor:pointer;white-space:nowrap}
@@ -104,14 +106,13 @@ table.rows tr.r.off td{color:var(--mu)}
 table.rows tr.r.off .lnk,table.rows tr.r.off .cn{font-weight:500;color:var(--mu)}
 table.rows tr.r.rec td{background:var(--recbg)}
 table.rows td.w1{width:1%;white-space:nowrap}
-table.rows td.sts{width:1%;white-space:nowrap;text-align:right;min-width:190px}
+table.rows td.sts{width:1%;white-space:nowrap;text-align:right;width:auto}
 table.rows td.g{padding:0;background:var(--bg)}
 table.rows .cn{font-weight:700}
 .acts{display:none;gap:6px;justify-content:flex-end}
 .acts .btn.sm{min-height:20px;height:20px;padding:0 10px;font-size:11.5px;line-height:1}
 table.rows tr.r:hover .acts,table.rows tr.r:focus-within .acts{display:inline-flex}
 table.rows tr.r:hover .stc,table.rows tr.r:focus-within .stc{display:none}
-@media(max-width:760px){table.rows .hr,table.rows .cn{display:none}}
 .tt{font-weight:700}
 .sy{color:var(--mu);margin-top:2px}
 .clamp{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
@@ -200,3 +201,8 @@ table.t tr:last-child td{border-bottom:0}
 .seg.on{background:var(--ac);color:var(--on)}
 
 .toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);z-index:80;max-width:min(560px,92vw);padding:10px 16px;border-radius:12px;background:var(--tx);color:var(--bg);font-weight:500;box-shadow:0 8px 24px rgba(0,0,0,.3)}
+
+@media (max-width: 560px) {
+  .page {padding-left:0px;padding-right:0px;}
+  .page-title, .tabs, .cols {padding-left:20px;padding-right:20px;}
+}

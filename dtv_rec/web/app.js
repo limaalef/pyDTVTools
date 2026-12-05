@@ -55,7 +55,7 @@ function renderPills() {
   const st = S.status, l = st && st.link;
   let tv;
   if (!l) tv = '<span class="pill"><i class="dot warn"></i>Verificando a TV…</span>';
-  else if (l.connected && l.forward && l.api) tv = `<span class="pill" tabindex="0" title="Endereço da TV"><i class="dot"></i><span class="sw"><span class="a">TV conectada</span><span class="b">${esc(l.device)}</span></span></span>`;
+  else if (l.connected && l.forward && l.api) tv = `<span class="pill" tabindex="0" title="Endereço da TV"><i class="dot"></i><span class="sw"><span class="a">TV<span class="c"> conectada</span></span><span class="b">${esc(l.device)}</span></span></span>`;
   else tv = `<span class="pill"><i class="dot bad"></i>${esc(l.message || 'TV indisponível')}</span>`;
   $('#pills').innerHTML = tv;
 }
@@ -103,7 +103,7 @@ function renderAgend() {
 <td><button class="lnk" data-act="${live ? 'status' : 'edit'}" data-id="${r.id}" data-run="${r.run_id}">${esc(r.nome)}</button></td>
 <td class="sts"><span class="stc">${chip}</span><span class="acts">${acts}</span></td></tr>`;
   }).join('') + '</tbody>').join('');
-  $('#view').innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px">
+  $('#view').innerHTML = `<div class="page-title title-button">
 <h1>Agendamentos <span class="mu">(${S.schedules.length})</span></h1>
 <button class="btn" data-act="new">Novo agendamento</button></div><div id="live"></div>
 ${S.schedules.length ? `<div class="list"><table class="rows">${body}</table></div>`
@@ -125,7 +125,7 @@ function renderGrav() {
     return `<div class="rr"><div class="d"><b>${dm(h.inicio)}/${(h.inicio || '').slice(0, 4)}</b><span class="mu">${hm(h.inicio)}${dur}</span></div><div class="mu">${esc(h.canal_nome)}</div>
 <div class="t"><b>${esc(h.nome)}</b>${h.arquivo ? `<div class="wrap" title="${esc(h.arquivo)}">${esc(h.arquivo)}</div>` : ''}${msg}${dg}</div><div><span class="st ${cls}">${esc(txt)}</span></div></div>`;
   }).join('');
-  $('#view').innerHTML = `<div style="display:flex;align-items:baseline;gap:10px;margin-bottom:14px"><h1>Gravações <span class="mu">(${S.history.length})</span></h1></div>
+  $('#view').innerHTML = `<div class="page-title"><h1>Gravações <span class="mu">(${S.history.length})</span></h1></div>
 ${S.history.length ? rows : '<div class="card"><div class="empty">Nenhuma gravação ainda.</div></div>'}`;
 }
 
@@ -155,7 +155,7 @@ function renderEpg() {
   else if (S.epgError) main = `<div class="card"><div class="empty">${esc(S.epgError)}</div></div>`;
   else if (!progs.length) main = '<div class="card"><div class="empty">Sem programação disponível para este canal.</div></div>';
   else main = `<div class="list"><table class="rows">${body}</table></div>`;
-  $('#view').innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:14px">
+  $('#view').innerHTML = `<div class="page-title title-button">
 <div><h1>EPG</h1>${d && d.erro ? `<div class="small">Última busca falhou: ${esc(d.erro)}</div>` : ''}</div>
 <button class="btn sec" data-act="epg-refresh">Atualizar agora</button></div>
 <div class="epg"><nav class="card side" aria-label="Canais">${side || '<p class="small" style="padding:8px">Sem canais.</p>'}</nav><div class="epgc">${main}</div></div>`;
@@ -213,7 +213,7 @@ ${e && e.erro ? `<div class="err" style="margin-top:8px">A última busca falhou:
 <div id="tt-out" role="status">${S.tuneOut}</div>
 <div id="tt-recent"></div></div></div></div></div>`;
   }
-  $('#view').innerHTML = `<div style="margin-bottom:14px"><h1>Configurações</h1></div><div class="tabs" role="tablist">${tabs}</div>${body}`;
+  $('#view').innerHTML = `<div style="margin-bottom:14px"><h1 class="page-title">Configurações</h1></div><div class="tabs" role="tablist">${tabs}</div>${body}`;
   if (S.cfgTab === 'g') updateNamePreview();
   if (S.cfgTab === 'h') { renderHw(); renderTraces(); }
 }
