@@ -17,6 +17,7 @@ DEFAULTS = {
     "adb": "",              # caminho do adb ('' = PATH / Android SDK / ./platform-tools)
     "api_port": 44642,      # API do player (na TV e, depois do forward, neste computador)
     "port": 8999,           # porta da página web
+    "media_port": 33083,    # porta FIXA deste computador para o MPD da TV (a da TV muda ao trocar de canal e em falhas de sinal; 0 = a mesma da TV)
     "save_dir": "",         # onde ficam os MP4 ('' = Vídeos/DTV)
     "tmp_dir": "",          # pasta temporária do dash-capture ('' = a de saída)
     "folga_antes": 2,       # folgas padrão, em minutos (Configurações > Gravação)
@@ -33,7 +34,7 @@ DEFAULTS = {
     "lan_hash": "",         # hash PBKDF2 da senha (a senha em si nunca é gravada; ver set_lan_password)
 }
 
-LIMITS = {"api_port": (1, 65535), "port": (1, 65535), "folga_antes": (0, 120), "folga_depois": (0, 120), "tune_lead": (0, 300), "epg_horas": (1, 48)}
+LIMITS = {"api_port": (1, 65535), "port": (1, 65535), "media_port": (0, 65535), "folga_antes": (0, 120), "folga_depois": (0, 120), "tune_lead": (0, 300), "epg_horas": (1, 48)}
 
 
 def data_dir() -> Path:

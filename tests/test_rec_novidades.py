@@ -479,3 +479,108 @@ def test_info_reports_outdated_service(svc):
     assert winsvc.info()["reasons"] == []
     state["s"] = "absent"
     assert winsvc.info()["installed"] is False and winsvc.info()["reasons"] == []
+
+
+# ───────────── porta fixa do MPD ─────────────
+def _free_port():
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        return sk.getsockname()[1]
+
+
+def _forwards(fake, local=None):
+    """Forwards do adb falso (sem o da API do player); com `local`, só os dessa porta local."""
+    p = fake.adb_dir / "forwards"
+    rows = [l.split()[1:] for l in p.read_text().splitlines()] if p.exists() else []
+    return [r for r in rows if (r[0] == f"tcp:{local}" if local else r[0] != f"tcp:{fake.server.server_address[1]}")]
+
+
+def _mpd_listener(port):
+    """O lado de cá do `adb forward`: em produção o adb entrega a conexão à TV; no teste um servidor local responde no lugar."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class M(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):
+            body = b'<?xml version="1.0"?><MPD type="dynamic"></MPD>'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    srv = ThreadingHTTPServer(("127.0.0.1", port), M)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_media_url_uses_a_fixed_local_port(rig):
+    tv, fake, cfg = rig
+    local = _free_port()
+    cfg.update({"media_port": local})
+    tv.link_status()
+    url = tv.media_url(f"http://127.0.0.1:{F.MEDIA_PORT}/broadcast0/service1/mpd.mpd?x=1")
+    assert url == f"http://127.0.0.1:{local}/broadcast0/service1/mpd.mpd?x=1"
+    assert _forwards(fake, local) == [[f"tcp:{local}", f"tcp:{F.MEDIA_PORT}"]]
+
+
+def test_media_port_zero_keeps_the_tv_port(rig):
+    tv, fake, cfg = rig
+    cfg.update({"media_port": 0})
+    tv.link_status()
+    assert tv.media_url("http://127.0.0.1:41234/m.mpd") == "http://127.0.0.1:41234/m.mpd"
+    assert [f"tcp:41234", "tcp:41234"] in _forwards(fake)
+
+
+def test_tv_port_change_remaps_the_same_local_port(rig):
+    tv, fake, cfg = rig
+    local = _free_port()
+    cfg.update({"media_port": local})
+    srv = _mpd_listener(local)
+    try:
+        tv.link_status()
+        url = tv.tune("urn:tv30:globospo", timeout=10, sleep=lambda s: time.sleep(0.05))
+        assert url.startswith(f"http://127.0.0.1:{local}/") and tv.sync_media("urn:tv30:globospo") is None      # nada mudou
+        fake.mpd_port = 33999                                                                                 # a TV passou a entregar o MPD em outra porta
+        assert tv.sync_media("urn:tv30:globospo") == (F.MEDIA_PORT, 33999)
+        assert _forwards(fake, local) == [[f"tcp:{local}", "tcp:33999"]]                                              # a mesma porta local, agora apontando para a nova
+        assert tv.sync_media("urn:tv30:globospo") is None                                                      # e só avisa uma vez
+        assert tv.media_url(f"http://127.0.0.1:33999/broadcast0/service1/mpd.mpd") == url                      # a URL da captura continua a mesma
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_sync_media_ignores_other_channel(rig):
+    tv, fake, cfg = rig
+    local = _free_port()
+    cfg.update({"media_port": local})
+    tv.link_status()
+    tv.launch_app()
+    fake.current = "urn:tv30:outro"
+    fake.mpd_port = 33999
+    assert tv.sync_media("urn:tv30:globospo") is None and _forwards(fake, local) == []          # outro canal na tela: não mexe no forward da gravação
+
+
+def test_engine_watch_media_remaps_only_for_active_runs(env):
+    eng, clock, tv, store, _ = env
+    calls = []
+    eng.tv.sync_media = lambda ch: calls.append(ch) or (111, 222)
+    eng.cfg.update({"media_port": 40123})
+    assert eng.watch_media() == 0 and calls == []                                          # sem gravação: nada a vigiar
+    eng.save_schedule(SCHED)
+    clock.at("2026-12-01 19:20:00")
+    until(eng, lambda: run_of(eng) and run_of(eng).state == "recording")
+    assert eng.watch_media() == 1 and calls == [SCHED["canal_id"]]
+    assert any("porta do MPD na TV mudou (111 → 222)" in l for l in eng.logs)
+    eng.cfg.update({"media_port": 0})
+    assert eng.watch_media() == 0                                                          # sem porta fixa a URL muda junto: não há o que refazer
+
+
+def test_media_port_config_is_validated(tmp_path):
+    cfg = Config(tmp_path / "c.json")
+    assert cfg["media_port"] == 33083
+    cfg.update({"media_port": "38983"})
+    assert cfg["media_port"] == 38983
+    with pytest.raises(ValueError):
+        cfg.update({"media_port": 70000})

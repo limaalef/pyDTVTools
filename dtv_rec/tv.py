@@ -114,6 +114,8 @@ def flatten(items):
 
 class Tv:
     def __init__(self, cfg):
+        self.media_remote = {}            # porta local -> porta do MPD na TV, como o forward ficou da última vez
+        self.media_changed = None
         self.cfg = cfg
 
     # ───────────── adb ─────────────
@@ -150,20 +152,21 @@ class Tv:
                 states[parts[0]] = parts[1]
         return states
 
-    def _has_forward(self, port: int) -> bool:
+    def _has_forward(self, port: int, remote: int | None = None) -> bool:
         s = serial_of(self.cfg["device"])
         r = self._adb("forward", "--list", with_serial=False)
         for line in (r.stdout or "").splitlines():
             t = line.split()
-            if len(t) >= 3 and t[0] == s and t[1] == f"tcp:{port}" and t[2] == f"tcp:{port}":
+            if len(t) >= 3 and t[0] == s and t[1] == f"tcp:{port}" and t[2] == f"tcp:{remote if remote is not None else port}":
                 return True
         return False
 
-    def ensure_forward(self, port: int) -> bool:
-        if self._has_forward(port):
+    def ensure_forward(self, port: int, remote: int | None = None) -> bool:
+        """Garante `adb forward tcp:<port> tcp:<remote>` (remote = port quando omitido). Se a porta local já aponta para outra porta da TV, refaz."""
+        if self._has_forward(port, remote):
             return True
-        self._adb("forward", f"tcp:{port}", f"tcp:{port}")
-        return self._has_forward(port)
+        self._adb("forward", f"tcp:{port}", f"tcp:{port if remote is None else remote}")
+        return self._has_forward(port, remote)
 
     def link_status(self, repair: bool = True) -> dict:
         """Garante (repair=True) adb conectado + forward da porta da API e informa o estado de cada passo."""
@@ -374,10 +377,26 @@ class Tv:
     def media_url(self, video_url: str) -> str:
         """O MPD fica no loopback da TV: redireciona a porta dele e devolve o endereço local."""
         u = urllib.parse.urlparse(video_url)
-        port = u.port or 80
-        if serial_of(self.cfg["device"]) and not self.ensure_forward(port):
-            raise TvError(f"Falha no forward da porta de mídia {port}.")
-        return urllib.parse.urlunparse(("http", f"127.0.0.1:{port}", u.path, u.params, u.query, ""))
+        remote = u.port or 80
+        local = int(self.cfg["media_port"] or 0) or remote          # porta fixa aqui: a URL do MPD não muda quando a da TV muda (troca de canal, falha de sinal)
+        if serial_of(self.cfg["device"]):
+            if not self.ensure_forward(local, remote):
+                raise TvError(f"Falha no forward da porta de mídia (aqui {local} → TV {remote})." + (" Se outro programa usa essa porta, mude 'media_port' nas configurações." if local != remote else ""))
+            if self.media_remote.get(local) not in (None, remote):
+                self.media_changed = (self.media_remote[local], remote)
+            self.media_remote[local] = remote
+        return urllib.parse.urlunparse(("http", f"127.0.0.1:{local}", u.path, u.params, u.query, ""))
+
+    def sync_media(self, channel_id: str) -> tuple | None:
+        """Com o canal ainda sendo o pedido, confere se a porta do MPD na TV mudou e, se mudou, refaz o forward da porta fixa.
+        Devolve (porta_antiga, porta_nova) quando refez, senão None."""
+        cur = self.current()
+        if cur["id"] != channel_id or not cur["video_url"]:
+            return None
+        self.media_changed = None
+        self.media_url(cur["video_url"])
+        ch, self.media_changed = self.media_changed, None
+        return ch
 
     def manifest_ok(self, url: str, timeout: float = 5) -> bool:
         """O MPD responde de verdade? (a TV pode informar o canal e o endereço sem estar entregando vídeo)"""

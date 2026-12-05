@@ -64,6 +64,7 @@ class Engine:
         self._cache: dict = {}
         self.tune_traces: deque = deque(maxlen=20)       # últimas sintonias (com todos os passos), para investigar falhas
         self.epg_error = ""
+        self.media_poll_s = 3                             # de quanto em quanto tempo o vigia confere a porta do MPD durante gravações
         self.epg_poll_s = 20                              # de quanto em quanto tempo o laço da EPG confere se já venceu o período
         self._epg_lock = threading.Lock()
         self.started_at = clock()
@@ -97,7 +98,7 @@ class Engine:
 
     # ───────────── ciclo de vida ─────────────
     def start(self):
-        for target in (self._loop, self._link_loop, self._epg_loop, self._startup):
+        for target in (self._loop, self._link_loop, self._media_loop, self._epg_loop, self._startup):
             t = threading.Thread(target=target, daemon=True)
             t.start()
             self._threads.append(t)
@@ -144,6 +145,33 @@ class Engine:
             except Exception as e:      # noqa: BLE001
                 self.log(f"erro na verificação da TV: {type(e).__name__}: {e}")
             self._stop.wait(15)
+
+    def _media_loop(self):
+        """Durante uma gravação a porta do MPD na TV pode mudar (troca de canal, falha de sinal). A URL da captura usa uma porta local FIXA
+        (`media_port`); aqui só se refaz o forward para a porta nova, e a captura (que insiste em falhas) volta a receber os segmentos."""
+        while not self._stop.is_set():
+            try:
+                self.watch_media()
+            except Exception as e:      # noqa: BLE001
+                self.log(f"erro ao vigiar a porta do MPD: {type(e).__name__}: {e}")
+            self._stop.wait(self.media_poll_s)
+
+    def watch_media(self) -> int:
+        """Uma passada do vigia; devolve quantos forwards refez."""
+        if not int(self.cfg["media_port"] or 0):
+            return 0                                            # sem porta fixa a URL muda junto com a da TV: não há o que refazer aqui
+        with self.lock:
+            runs = [r for r in self.runs.values() if r.state in ("ready", "recording")]
+        fixed = 0
+        for ch in {r.sched["canal_id"] for r in runs}:
+            try:
+                changed = self.tv.sync_media(ch)
+            except TvError:
+                continue
+            if changed:
+                fixed += 1
+                self.log(f"porta do MPD na TV mudou ({changed[0]} → {changed[1]}): forward refeito; a captura continua em 127.0.0.1:{self.cfg['media_port']}")
+        return fixed
 
     def refresh_link(self, repair: bool = True) -> dict:
         st = self.tv.link_status(repair=repair)

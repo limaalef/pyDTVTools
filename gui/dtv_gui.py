@@ -14,7 +14,7 @@ import os
 import sys
 
 APP_NAME = "DTV Tools"
-APP_VERSION = "1.6.2"
+APP_VERSION = "1.6.3"
 
 
 if __name__ == "__main__" and len(sys.argv) > 1 and sys.argv[1] == "--cli":
@@ -2683,7 +2683,7 @@ class AdbPage(Page):
         self.out_port = self.spin(0, 65535, 0, special="Igual")
         self.out_port.setFixedWidth(120)
         for label, spin, hint in (("Porta de conexão", self.api_port, "API do player, no aparelho"),
-                                  ("Porta de saída", self.out_port, "neste computador (Igual = a do aparelho)")):
+                                  ("Porta de saída", self.out_port, "neste computador (0 = mesma do aparelho)")):
             row = QHBoxLayout()
             row.setSpacing(12)
             row.addWidget(spin)
@@ -3058,11 +3058,22 @@ class RecPage(Page):
         row = QHBoxLayout()
         row.setSpacing(12)
         row.addWidget(self.port)
-        hl = QLabel("a página abre em 127.0.0.1 (só esta máquina)")
+        hl = QLabel("a página abre em 127.0.0.1 (só nesta máquina)")
         set_px(hl, 12)
         tone(hl, 0.63)
         row.addWidget(hl, 1)
         f.addRow("Porta da página", row)
+        self.media_port = self.spin(0, 65535, 9000, special="Igual")
+        self.media_port.setFixedWidth(120)
+        row = QHBoxLayout()
+        row.setSpacing(12)
+        row.addWidget(self.media_port)
+        ml = QLabel("porta fixa p/ MPD (0 = mesma do aparelho)")
+        set_px(ml, 12)
+        tone(ml, 0.63)
+        ml.setWordWrap(True)
+        row.addWidget(ml, 1)
+        f.addRow("Porta do MPD", row)
         self.lan = QCheckBox("Permitir acesso pela rede local (com uso de usuário e senha)")
         f.addRow("Rede local", self.lan)
         self.lan_user = QLineEdit()
@@ -3163,6 +3174,7 @@ class RecPage(Page):
             self.adb_path.setText(c.get("adb") or "")
             self.save_dir.setText(c.get("save_dir") or "")
             self.port.setValue(int(c.get("port", 8999)))
+            self.media_port.setValue(int(c.get("media_port", 9000)))
             self.open_on_start.blockSignals(True)
             self.open_on_start.setChecked(bool(c.get("open_app_on_start", True)))
             self.open_on_start.blockSignals(False)
@@ -3191,7 +3203,7 @@ class RecPage(Page):
         self.lan_hint.setText(f"Acesse pelo endereço http://{ip}:{self.port.value()} (reinicie o servidor/serviço após configuração)")
 
     def save_cfg(self, then=None):
-        pairs = [f"device={self.device.text().strip()}", f"adb={self.adb_path.text()}", f"save_dir={self.save_dir.text()}", f"port={self.port.value()}",
+        pairs = [f"device={self.device.text().strip()}", f"adb={self.adb_path.text()}", f"save_dir={self.save_dir.text()}", f"port={self.port.value()}", f"media_port={self.media_port.value()}",
                  f"winsw={self.winsw.text()}", f"lan_user={self.lan_user.text().strip()}"]
         new_pw = self.lan_pass.text()
         if self.lan.isChecked():

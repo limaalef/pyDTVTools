@@ -42,7 +42,8 @@ elif a[:2] == ["forward", "--list"]:
         print(l)
 elif a[:1] == ["forward"]:
     s = (lines("connected") or ["?"])[0]
-    add("forwards", f"{s} {a[1]} {a[2]}")
+    keep = [l for l in lines("forwards") if l.split()[1:2] != [a[1]]]          # a mesma porta local é refeita (rebind), não duplicada
+    open(os.path.join(d, "forwards"), "w").write("".join(l + "\n" for l in keep) + f"{s} {a[1]} {a[2]}\n")
 elif a[:2] == ["shell", "am"]:
     open(os.path.join(d, "app_open"), "w").write("1"); print("Starting: Intent { cmp=com.mirakulo.tv30/.MainActivity }")
 else:
@@ -124,6 +125,7 @@ class FakeTv:
         self.server = None
         self.media = None
         self.mpd_up = True
+        self.mpd_port = MEDIA_PORT                         # porta do MPD "na TV": muda ao trocar de canal e em falha de sinal
 
     def app_open(self) -> bool:
         return (self.adb_dir / "app_open").exists()
@@ -174,7 +176,7 @@ class FakeTv:
                     c = next((c for c in tv.channels if c["layers"]["core"]["globalServiceID"] == tv.current), None)
                     if not c:
                         return self.send(200, {"channelName": "", "programs": [], "layers": {"core": {"globalServiceID": "", "videoUrl": ""}}})
-                    core = dict(c["layers"]["core"], videoUrl=f"http://127.0.0.1:{MEDIA_PORT}/broadcast0/service1/mpd.mpd")
+                    core = dict(c["layers"]["core"], videoUrl=f"http://127.0.0.1:{tv.mpd_port}/broadcast0/service1/mpd.mpd")
                     return self.send(200, {"channelName": c["channelName"], "programs": tv.programs[1:2] if tv.current == "urn:tv30:globospo" else [],
                                            "layers": {"core": core}})
                 if u.path == "/internal/tv3/all-services/info/esg":
