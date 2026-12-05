@@ -32,13 +32,17 @@ jobs:
       - name: Testes do script e contrato com a interface
         run: pip install pytest && python -m pytest -q
       - name: Testes funcionais da GUI
-        run: python tests/gui/functional.py
+        timeout-minutes: 6
+        run: python -u tests/gui/functional.py
         env:
           QT_QPA_PLATFORM: offscreen
+          PYTHONUNBUFFERED: "1"
       - name: Teste funcional da página do servidor de gravação
-        run: python tests/gui/rec_page.py
+        timeout-minutes: 5
+        run: python -u tests/gui/rec_page.py
         env:
           QT_QPA_PLATFORM: offscreen
+          PYTHONUNBUFFERED: "1"
 
   build:
     name: Build ${{ matrix.name }}

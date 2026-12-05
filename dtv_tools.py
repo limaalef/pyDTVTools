@@ -41,7 +41,7 @@ import zlib
 from datetime import datetime
 from pathlib import Path
 
-__version__ = "1.6.0"
+__version__ = "1.6.1"
 PROTOCOL_VERSION = 2
 # What a controlling program (the GUI) may rely on; listed by `describe`, `doctor` and the `hello` event.
 FEATURES = ("json", "control", "begin", "stage-progress", "describe", "log-events", "isolation", "update-check", "dash-live", "preview", "frame-preview", "fetch-tool", "recover")
@@ -6187,6 +6187,20 @@ class CaptureJournal:
             self.save()
 
 
+def describe_audio_init(path) -> str:
+    """Codec e canais da faixa de áudio, lidos do segmento de inicialização (só para diagnóstico)."""
+    try:
+        data = Path(path).read_bytes()
+    except OSError as e:
+        return f"não consegui ler o init ({e})"
+    fourcc = next((t.decode() for t in (b"mhm1", b"mhm2", b"mha1", b"mha2", b"mp4a", b"ec-3", b"ac-3", b"ac-4", b"Opus", b"fLaC", b"alac") if t in data), "desconhecido")
+    ch = None
+    i = data.find(fourcc.encode()) if fourcc != "desconhecido" else -1
+    if i >= 0 and i + 4 + 16 <= len(data):      # AudioSampleEntry: 6 reservados + dref(2) + 8 + channelcount(2) + samplesize(2) + ... + samplerate(4)
+        ch = struct.unpack(">H", data[i + 4 + 6 + 2 + 8:i + 4 + 6 + 2 + 8 + 2])[0]
+    return f"codec {fourcc}" + (f", {ch} canal(is)" if ch else "") + f" (init de {len(data)} bytes)"
+
+
 def dash_package(*, mp4box, work_dir, temp_vvc, temp_aud, timing_d, timing_p, frames, has_audio, first_aud_sec, sst, want_subs, sub_fmt,
                  sidecar, keep_lead_in, final_mp4, fps_hint, clog, post_set, stop_live=lambda: None):
     """
@@ -6403,6 +6417,7 @@ def cmd_dash_capture(a):
 
     st_audio = {"expected_sec": None, "last_payload": None}
     AUDIO_FRAME_SEC = 1024 / 48000.0
+    aud_diag = {"n": 0, "head": None, "warned": False}
 
     f_vvc = open(temp_vvc, "wb")
     f_aud = open(temp_aud, "wb")
@@ -6549,6 +6564,8 @@ def cmd_dash_capture(a):
                             ts_, nlen, params, ddur = parse_init_file(i_path)
                             init_info[k] = {"ts": ts_, "nlen": nlen, "params": params, "ddur": ddur}
                             clog("INFO", f"Init {k} loaded (timescale={ts_}, nal_len={nlen})")
+                            if k == "audio":
+                                clog("INFO", "Áudio do stream: " + describe_audio_init(i_path))
                             if k == "vvc_base":
                                 v_ts_holder["ts"] = ts_
                                 if params:
@@ -6597,6 +6614,9 @@ def cmd_dash_capture(a):
                         a_ts = init_info["audio"]["ts"] if init_info["audio"] else (tracks["audio"]["meta"]["timescale"] if tracks["audio"]["meta"] else 48000)
                         for pts, _, apay in parse_m4s_file(seg_path, init_info["audio"]["ddur"] if init_info["audio"] else 0):
                             aud_wait.append((pts / a_ts, apay))
+                            aud_diag["n"] += 1
+                            if aud_diag["head"] is None:
+                                aud_diag["head"] = apay[:12].hex(" ")
                 # 4. pair VVC + LCEVC (ordered)
                 merger.pump()
                 f_tim.flush()                       # the timing goes to disk BEFORE the video: after a crash it is never behind the frames
@@ -6614,7 +6634,17 @@ def cmd_dash_capture(a):
                             aud_wait = aud_wait[valid_start:] # Preserva o pre-roll a partir do Sync
                             st["audio_started"] = True
                         else:
-                            aud_wait.clear() # Aguarda a chegada de um SyncWord válido
+                            # Nenhum sincronismo até o início do vídeo (o áudio do stream só traz um por segmento e o primeiro segmento já começa
+                            # depois do primeiro quadro): em vez de perder o áudio todo, começa no primeiro sincronismo que chegar. O áudio
+                            # fica um pouco depois do vídeo, como um atraso comum (o empacotamento apara o início para casar as trilhas).
+                            late = next((i for i, (_, pay) in enumerate(aud_wait) if pay.startswith(b"\xC0\x01\xA5")), None)
+                            if late is not None:
+                                aud_wait = aud_wait[late:]
+                                st["audio_started"] = True
+                                clog("INFO", f"Áudio começa {round((aud_wait[0][0] - st['first_vvc_sec']) * 1000)} ms depois do vídeo: "
+                                     "não há pacote de sincronismo MPEG-H antes do primeiro quadro.")
+                            else:
+                                aud_wait.clear() # Aguarda a chegada de um SyncWord válido
                             
                     if st.get("audio_started") and aud_wait:
                         for a_sec, apay in aud_wait:
@@ -6646,6 +6676,11 @@ def cmd_dash_capture(a):
                             
                         aud_wait.clear()
                         f_aud.flush()
+                if st["first_vvc_sec"] is not None and not st["has_audio"] and aud_diag["n"] >= 200 and not aud_diag["warned"]:
+                    aud_diag["warned"] = True      # só avisa: o critério de início do áudio (abaixo) não muda
+                    clog("WARN", f"O áudio foi baixado ({aud_diag['n']} pacotes), mas não pôde ser gravado: não há pacote com sincronismo MPEG-H (C0 01 A5) "
+                         f"nem antes nem depois do início do vídeo. O MP4 sairá SEM áudio. Primeiros bytes do primeiro pacote: {aud_diag['head']}. "
+                         "Provavelmente o áudio do stream não é MPEG-H; envie esta linha e a de 'Áudio do stream' ao autor.")
                 if want_subs and tracks["subtitle"]["meta"]:
                     try:
                         sub = tracks["subtitle"]

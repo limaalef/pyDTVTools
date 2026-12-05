@@ -198,3 +198,19 @@ def test_mpd_lists_subtitles_and_alternative_representations(tmp_path):
     assert sub["lang"] == "por" and sub["codecs"] == "stpp" and sub["role"] == "subtitle"
     assert tracks["vvc_base"]["meta"]["codecs"]            # a trilha gravada continua a primeira representação
     assert not (tmp_path / "subtitle").exists()            # nada é baixado/criado para a legenda
+
+
+def _audio_entry(fourcc: bytes, channels: int) -> bytes:
+    body = b"\x00" * 6 + b"\x00\x01" + b"\x00" * 8 + channels.to_bytes(2, "big") + b"\x00\x10\x00\x00\xbb\x80\x00\x00"
+    return (len(body) + 8).to_bytes(4, "big") + fourcc + body
+
+
+def test_describe_audio_init_names_codec_and_channels(tmp_path):
+    for fourcc, ch, want in ((b"mhm1", 6, "mhm1"), (b"mp4a", 2, "mp4a"), (b"ec-3", 2, "ec-3")):
+        f = tmp_path / f"init_{want}.mp4"
+        f.write_bytes(b"\x00\x00\x00\x08free" + _audio_entry(fourcc, ch))
+        assert d.describe_audio_init(str(f)).startswith(f"codec {want}, {ch} canal(is)")
+    f = tmp_path / "x.mp4"
+    f.write_bytes(b"\x00" * 40)
+    assert "desconhecido" in d.describe_audio_init(str(f))
+    assert "não consegui" in d.describe_audio_init(str(tmp_path / "nao_existe.mp4"))

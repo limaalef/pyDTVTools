@@ -84,7 +84,9 @@ page.save_cfg()
 check("rede local: usuário, senha (só o hash) e a chave ficam no arquivo",
       until(lambda: json.loads(cfgf.read_text()).get("lan") is True and json.loads(cfgf.read_text()).get("lan_hash", "").startswith("pbkdf2$")))
 c = json.loads(cfgf.read_text())
-check("rede local: a senha em si não é gravada e o campo é limpo", c["lan_user"] == "ana" and "segredo1" not in cfgf.read_text() and page.lan_pass.text() == "")
+check("rede local: a senha em si não é gravada", c["lan_user"] == "ana" and "segredo1" not in cfgf.read_text())
+until(lambda: page.lan_pass.text() == "" and "Reinicie" in page.msg.text())          # o arquivo é gravado antes de o processo terminar e a GUI reagir
+check("rede local: o campo da senha é limpo", page.lan_pass.text() == "")
 check("rede local: a GUI avisa que vale ao reiniciar", "Reinicie" in page.msg.text() and "http://" in page.lan_hint.text())
 page.toggle_server()
 check("para de forma graciosa", until(lambda: not page.ctl.running() and not page.server_up, 20))

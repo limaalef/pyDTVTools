@@ -1,5 +1,8 @@
 """Testes funcionais da GUI: fila, erro, parada suave/forçada e integração real com o dtv_tools.py (protocolo v2)."""
 import os, sys, tempfile, json
+import faulthandler
+# Se algo travar (já aconteceu no Actions, sem saída porque o stdout em pipe é bufferizado), mostra a pilha de todas as threads e encerra com erro.
+faulthandler.dump_traceback_later(int(os.environ.get("DTV_FUNC_TIMEOUT", "900")), exit=True)
 from pathlib import Path
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -60,7 +63,7 @@ w.close()
 R.program_and_prefix = lambda: (sys.executable, [os.path.join(ROOT, "tests", "gui", "old_dtv.py")])
 w = G.MainWindow(); w.show(); wait(500); done(w); wait(200)
 txt = [r["status"].text() for r in w.pages["tools"].rows.values()]
-check("script antigo: a página Ferramentas não fica em 'Verificando…'", all("Verificando" not in t and "1.6.0" in t and "unrecognized" in t for t in txt))
+check("script antigo: a página Ferramentas não fica em 'Verificando…'", all("Verificando" not in t and "1.6.1" in t and "unrecognized" in t for t in txt))
 w.close()
 
 # --- 1d. prévia do Corte MP4: quadros (ffmpeg real) e reprodução (ffplay trocado por um script)
