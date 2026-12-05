@@ -6,7 +6,7 @@
   python -m dtv_rec tv open-app | reboot                força a abertura do app DTV+ na TV / adb reboot
   python -m dtv_rec tune-test CANAL [--json]             sintoniza um canal mostrando cada passo (para investigar falhas)
   python -m dtv_rec diag [--out arquivo.json]            relatório de diagnóstico (adb, API, canais, sinal, EPG) para enviar a quem for ajudar
-  python -m dtv_rec service install|uninstall|start|stop|restart|status|fetch|xml    serviço do Windows (WinSW)
+  python -m dtv_rec service install|uninstall|start|stop|restart|status|info|update|fetch|xml    serviço do Windows (WinSW); `update` aplica uma versão nova sem reinstalar
 
 No programa compilado:  DTV-Tools.exe --rec <os mesmos comandos>
 """
@@ -190,6 +190,13 @@ def cmd_service(args) -> int:
         if args.action == "status":
             print(winsvc.status())
             return 0
+        if args.action == "info":
+            print(json.dumps(winsvc.info(), ensure_ascii=False))
+            return 0
+        if args.action == "update":
+            r = winsvc.update(lambda m: print(m, flush=True))
+            print("Serviço atualizado e em execução." if r["started"] else "Serviço atualizado (estava parado; inicie com: service start).")
+            return 0
         return winsvc.control(args.action)
     except (RuntimeError, ValueError) as e:
         print(e, file=sys.stderr)
@@ -222,7 +229,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", help="arquivo do relatório (padrão: dtv_rec_diag_AAAAMMDD_HHMMSS.json na pasta atual)")
     p.set_defaults(fn=cmd_diag)
     p = sub.add_parser("service")
-    p.add_argument("action", choices=["install", "uninstall", "start", "stop", "restart", "status", "fetch", "xml"])
+    p.add_argument("action", choices=["install", "uninstall", "start", "stop", "restart", "status", "info", "update", "fetch", "xml"])
     p.add_argument("--account", default="", help="conta local do usuário com que o serviço roda (exige a senha; padrão: conta local do sistema, sem senha)")
     p.add_argument("--password", default="", help="senha da conta (prefira --password-stdin)")
     p.add_argument("--password-stdin", action="store_true", help="lê a senha da entrada padrão")

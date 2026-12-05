@@ -396,3 +396,86 @@ def test_verify_history_endpoint_reports_orphans(tmp_path):
         assert got["orfas"] == 1 and got["removidas"] == 1 and app.store.history() == []
     finally:
         srv.shutdown()
+
+
+# ───────────── atualização do serviço ─────────────
+@pytest.fixture
+def svc(tmp_path, monkeypatch):
+    """O serviço do Windows simulado: `sc query` e o WinSW viram uma máquina de estados em memória (roda em qualquer sistema)."""
+    from dtv_rec import winsvc
+    monkeypatch.setenv("DTV_REC_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(winsvc, "_need_windows", lambda: None)
+    sd = winsvc.service_dir()
+    (sd / f"{winsvc.SERVICE_ID}.exe").write_bytes(b"MZ")
+    state = {"s": "running", "calls": []}
+    monkeypatch.setattr(winsvc, "status", lambda: state["s"])
+
+    def fake_winsw(args):
+        state["calls"].append(args[0])
+        state["s"] = {"stop": "stopped", "start": "running"}.get(args[0], state["s"])
+        return 0, ""
+    monkeypatch.setattr(winsvc, "_winsw", fake_winsw)
+    return winsvc, state, sd
+
+
+def _old_xml(winsvc, version="0.0.9", exe=r"C:\velho\DTV-Tools.exe", account=""):
+    return winsvc.build_xml(exe, "--rec serve", r"C:\velho", r"C:\Users\a\AppData\Roaming\DTV\rec", account, r"C:\Users\a").replace(f"dtv_rec {winsvc.__version__}", f"dtv_rec {version}")
+
+
+def test_xml_fields_and_update_reasons_ignore_path(svc):
+    winsvc, _, _ = svc
+    old = _old_xml(winsvc)
+    f = winsvc.xml_fields(old)
+    assert f["version"] == "0.0.9" and f["executable"].endswith("DTV-Tools.exe") and f["arguments"] == "--rec serve" and f["account"] == ""
+    assert winsvc.xml_fields(_old_xml(winsvc, account=r".\ana"))["account"] == r".\ana"
+    same = old.replace("<env name=\"PATH\" value=\"", "<env name=\"PATH\" value=\"C:\\\\outra;")      # só o PATH mudou: não é motivo para atualizar
+    assert winsvc.update_reasons(old, same) == []
+    reasons = winsvc.update_reasons(old, _old_xml(winsvc, version="0.1.0", exe=r"C:\novo\DTV-Tools.exe"))
+    assert any("versão" in r for r in reasons) and any("executável" in r for r in reasons) and len(reasons) == 2
+
+
+def test_update_stops_rewrites_xml_and_restarts(svc):
+    winsvc, state, sd = svc
+    xml = sd / f"{winsvc.SERVICE_ID}.xml"
+    xml.write_text(_old_xml(winsvc, account=r".\ana"), encoding="utf-8")
+    msgs = []
+    r = winsvc.update(msgs.append, sleep=lambda s: None)
+    assert state["calls"] == ["stop", "start"] and state["s"] == "running"          # a ordem importa: o XML só é trocado com o serviço parado
+    assert r["started"] and r["was"] == "running" and any("versão" in x for x in r["reasons"])
+    new = xml.read_text(encoding="utf-8")
+    assert f"dtv_rec {winsvc.__version__}" in new and r"<username>.\ana</username>" in new          # a conta é mantida
+    assert "0.0.9" not in new
+
+
+def test_update_keeps_a_stopped_service_stopped(svc):
+    winsvc, state, sd = svc
+    state["s"] = "stopped"
+    (sd / f"{winsvc.SERVICE_ID}.xml").write_text(_old_xml(winsvc), encoding="utf-8")
+    r = winsvc.update(lambda m: None, sleep=lambda s: None)
+    assert state["calls"] == [] and not r["started"] and state["s"] == "stopped"
+
+
+def test_update_fails_clearly_when_not_installed_or_not_stopping(svc, monkeypatch):
+    winsvc, state, sd = svc
+    (sd / f"{winsvc.SERVICE_ID}.xml").write_text(_old_xml(winsvc), encoding="utf-8")
+    monkeypatch.setattr(winsvc, "_winsw", lambda args: (0, ""))                      # o "stop" não faz nada: o serviço continua rodando
+    t = [0.0]
+    monkeypatch.setattr(winsvc.time, "time", lambda: t.__setitem__(0, t[0] + 100) or t[0])
+    with pytest.raises(RuntimeError, match="não parou a tempo"):
+        winsvc.update(lambda m: None, sleep=lambda s: None)
+    assert "0.0.9" in (sd / f"{winsvc.SERVICE_ID}.xml").read_text(encoding="utf-8")      # nada foi alterado
+    state["s"] = "absent"
+    with pytest.raises(RuntimeError, match="não está instalado"):
+        winsvc.update(lambda m: None)
+
+
+def test_info_reports_outdated_service(svc):
+    winsvc, state, sd = svc
+    assert winsvc.info()["installed"] and winsvc.info()["reasons"] == []              # sem XML: nada a comparar
+    (sd / f"{winsvc.SERVICE_ID}.xml").write_text(_old_xml(winsvc), encoding="utf-8")
+    i = winsvc.info()
+    assert i["state"] == "running" and i["version_service"] == "0.0.9" and i["version_current"] == winsvc.__version__ and i["reasons"]
+    winsvc.update(lambda m: None, sleep=lambda s: None)
+    assert winsvc.info()["reasons"] == []
+    state["s"] = "absent"
+    assert winsvc.info()["installed"] is False and winsvc.info()["reasons"] == []

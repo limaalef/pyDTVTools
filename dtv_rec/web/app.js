@@ -55,7 +55,7 @@ function renderPills() {
   const st = S.status, l = st && st.link;
   let tv;
   if (!l) tv = '<span class="pill"><i class="dot warn"></i>Verificando a TV…</span>';
-  else if (l.connected && l.forward && l.api) tv = `<span class="pill" tabindex="0" title="Endereço da TV"><i class="dot"></i><span class="sw"><span class="a">TV<span class="c"> conectada</span></span><span class="b">${esc(l.device)}</span></span></span>`;
+  else if (l.connected && l.forward && l.api) tv = `<span class="pill" tabindex="0" title="Endereço da TV"><i class="dot"></i><span class="sw"><span class="a">TV conectada</span><span class="b">${esc(l.device)}</span></span></span>`;
   else tv = `<span class="pill"><i class="dot bad"></i>${esc(l.message || 'TV indisponível')}</span>`;
   $('#pills').innerHTML = tv;
 }

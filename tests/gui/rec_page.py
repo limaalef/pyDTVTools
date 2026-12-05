@@ -88,6 +88,17 @@ check("rede local: a senha em si não é gravada", c["lan_user"] == "ana" and "s
 until(lambda: page.lan_pass.text() == "" and "Reinicie" in page.msg.text())          # o arquivo é gravado antes de o processo terminar e a GUI reagir
 check("rede local: o campo da senha é limpo", page.lan_pass.text() == "")
 check("rede local: a GUI avisa que vale ao reiniciar", "Reinicie" in page.msg.text() and "http://" in page.lan_hint.text())
+# serviço do Windows: o estado vem de `service info` (JSON); desatualizado pede "Atualizar serviço"
+page.IS_WIN = True
+page.on_service_status(0, json.dumps({"state": "running", "installed": True, "reasons": ["versão do programa: 0.0.9 → 0.1.0"]}), "")
+check("serviço: desatualizado mostra o aviso e habilita 'Atualizar serviço'", page.svc_btns["update"].isEnabled() and not page.svc_hint.isHidden() and "desatualizado" in page.svc_hint.text() and "Atualizar serviço" in page.svc_hint.text())
+page.on_service_status(0, json.dumps({"state": "running", "installed": True, "reasons": []}), "")
+check("serviço: em dia esconde o aviso, mas o botão continua disponível", page.svc_hint.isHidden() and page.svc_btns["update"].isEnabled() and page.svc_btns["stop"].isEnabled())
+page.on_service_status(0, json.dumps({"state": "absent", "installed": False, "reasons": []}), "")
+check("serviço: não instalado desabilita atualizar, parar e remover", not page.svc_btns["update"].isEnabled() and not page.svc_btns["uninstall"].isEnabled() and page.svc_btns["install"].isEnabled())
+page.on_service_status(0, "stopped", "")
+check("serviço: saída antiga (só o nome do estado) ainda funciona", page.svc_btns["start"].isEnabled() and page.svc_btns["update"].isEnabled())
+page.IS_WIN = False
 page.toggle_server()
 check("para de forma graciosa", until(lambda: not page.ctl.running() and not page.server_up, 20))
 check("a mensagem informa a parada", "parado" in page.msg.text().lower())

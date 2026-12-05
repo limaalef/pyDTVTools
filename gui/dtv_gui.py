@@ -3128,7 +3128,7 @@ class RecPage(Page):
         svc.body.addWidget(lb)
         brow = QHBoxLayout()
         self.svc_btns = {}
-        for key, text in (("fetch", "Baixar WinSW"), ("install", "Instalar serviço"), ("start", "Iniciar"), ("stop", "Parar"), ("uninstall", "Remover")):
+        for key, text in (("fetch", "Baixar WinSW"), ("install", "Instalar serviço"), ("start", "Iniciar"), ("stop", "Parar"), ("update", "Atualizar serviço"), ("uninstall", "Remover")):
             b = QPushButton(text)
             b.setEnabled(self.IS_WIN)
             b.clicked.connect(lambda _=False, k=key: self.service(k))
@@ -3136,6 +3136,10 @@ class RecPage(Page):
             self.svc_btns[key] = b
         brow.addStretch(1)
         svc.body.addLayout(brow)
+        self.svc_hint = muted_label("")
+        self.svc_hint.setWordWrap(True)
+        self.svc_hint.hide()
+        svc.body.addWidget(self.svc_hint)
         lay.addWidget(svc)
 
         self.srv_btn = self.primary("Iniciar servidor", self.toggle_server, default=False)
@@ -3269,7 +3273,7 @@ class RecPage(Page):
         now = time.time()
         if self.IS_WIN and now - self._t_svc > 10:
             self._t_svc = now
-            self.ctl.run_cli(["service", "status"], self.on_service_status)
+            self.ctl.run_cli(["service", "info"], self.on_service_status)
 
     def on_status(self, st):
         self.server_up = st is not None
@@ -3308,13 +3312,21 @@ class RecPage(Page):
         R[3].set(D if l.get("api") else (E if l.get("forward") else P), "" if l.get("api") else (l.get("message") or "Abra o app DTV+ na TV (o servidor abre sozinho ao gravar)"))
 
     def on_service_status(self, code, out, err):
-        s = (out or "").strip()
+        try:
+            info = json.loads(out)
+            s = info.get("state", "")
+        except ValueError:                                  # saída antiga (só o nome do estado)
+            info, s = {}, (out or "").strip()
         txt = {"absent": ("Não instalado", StatusIcon.PENDING), "running": ("Em execução", StatusIcon.DONE), "stopped": ("Instalado, parado", StatusIcon.SKIPPED),
                "starting": ("Iniciando…", StatusIcon.RUNNING), "stopping": ("Parando…", StatusIcon.RUNNING)}.get(s, (s or "Desconhecido", StatusIcon.PENDING))
         self.rows[5].set(txt[1], txt[0])
         for k, b in self.svc_btns.items():
             b.setEnabled(self.IS_WIN and {"fetch": True, "install": s == "absent", "uninstall": s != "absent" and s != "", "start": s in ("stopped", "other"),
-                                          "stop": s in ("running", "starting", "other")}[k])
+                                          "stop": s in ("running", "starting", "other"), "update": s not in ("absent", "")}[k])
+        reasons = info.get("reasons") or []
+        self.svc_hint.setVisible(bool(reasons))
+        if reasons:
+            self.svc_hint.setText("O serviço está desatualizado em relação a este programa. Clique em “Atualizar serviço” para que seja atualizado (não executar durante agendamentos em execução).")
 
     def tv_action(self, action, doing, done_msg):
         self.msg.setText(doing)
@@ -3367,6 +3379,9 @@ class RecPage(Page):
         if action == "install":
             self.msg.setText("Instalando o serviço… confirme a janela de permissão do Windows.")
             return self.save_cfg(then=lambda: self.ctl.run_cli(["service", "install"], done))
+        if action == "update":
+            self.msg.setText("Atualizando o serviço… (para, aplica a versão nova e inicia; o que está gravando é empacotado) confirme a janela de permissão, se aparecer.")
+            return self.ctl.run_cli(["service", "update"], done)
         self.msg.setText(f"Serviço: {action}… confirme a janela de permissão do Windows, se aparecer.")
         self.ctl.run_cli(["service", action], done)
 

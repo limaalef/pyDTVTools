@@ -15,10 +15,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from pathlib import Path
 from xml.sax.saxutils import escape
 
+from . import __version__
 from .config import data_dir, search_path
 
 SERVICE_ID = "DTVRec"
@@ -68,7 +70,7 @@ def build_xml(executable: str, arguments: str, workdir: str, home: str, account:
     return f"""<service>
   <id>{SERVICE_ID}</id>
   <name>DTV+ Recording Server</name>
-  <description>DTVRS: servidor de gravação do DTV+ (pyDTVTools).</description>
+  <description>DTVRS: servidor de gravação do DTV+ (pyDTVTools). dtv_rec {__version__}</description>
   <executable>{escape(executable)}</executable>
   <arguments>{escape(arguments)}</arguments>
   <workingdirectory>{escape(workdir)}</workingdirectory>
@@ -187,6 +189,78 @@ def install(cfg, account: str = "", password: str = "", log=print) -> str:
     if code != 0:
         raise RuntimeError("A instalação do serviço falhou" + (f": {out[:300].replace(password, '***') if password else out[:300]}" if out else " (confirme a janela de permissão do Windows)."))
     return str(d)
+
+
+def xml_fields(xml: str) -> dict:
+    """O que o XML instalado diz sobre o programa que o serviço executa (para saber se o serviço aponta para a versão atual)."""
+    def tag(name):
+        m = re.search(rf"<{name}>(.*?)</{name}>", xml or "", re.S)
+        return m.group(1).strip() if m else ""
+    home = re.search(r'<env name="DTV_REC_HOME" value="([^"]*)"', xml or "")
+    ver = re.search(r"dtv_rec ([\w.\-+]+)</description>", xml or "")
+    return {"version": ver.group(1) if ver else "", "executable": tag("executable"), "arguments": tag("arguments"), "workingdirectory": tag("workingdirectory"),
+            "home": home.group(1) if home else "", "account": tag("username")}
+
+
+def update_reasons(old_xml: str, new_xml: str) -> list:
+    """Diferenças que pedem atualizar o serviço (o PATH não conta: muda de um processo para outro sem significar nada)."""
+    a, b = xml_fields(old_xml), xml_fields(new_xml)
+    names = {"version": "versão do programa", "executable": "executável", "arguments": "argumentos", "workingdirectory": "pasta do programa", "home": "pasta de dados"}
+    return [f"{names[k]}: {a[k] or '—'} → {b[k] or '—'}" for k in names if a[k] != b[k]]
+
+
+def _new_xml(old_xml: str) -> str:
+    exe, args, wd = launch_command()
+    return build_xml(exe, args, wd, str(data_dir()), xml_fields(old_xml)["account"], str(Path.home()))
+
+
+def info() -> dict:
+    """Estado do serviço e se ele precisa ser atualizado: {state, installed, reasons, version_service, version_current}."""
+    state = status()
+    xml_path = service_dir() / f"{SERVICE_ID}.xml"
+    old = xml_path.read_text(encoding="utf-8") if xml_path.is_file() else ""
+    installed = state != "absent"
+    return {"state": state, "installed": installed, "version_current": __version__, "version_service": xml_fields(old)["version"],
+            "reasons": update_reasons(old, _new_xml(old)) if installed and old else []}
+
+
+def _wait_state(wanted, timeout: float, sleep=time.sleep) -> str:
+    end = time.time() + timeout
+    st = status()
+    while st not in wanted and time.time() < end:
+        sleep(1.0)
+        st = status()
+    return st
+
+
+def update(log=print, sleep=time.sleep) -> dict:
+    """Atualiza o serviço sem desinstalar: para (o servidor empacota o que estiver gravando), regrava o XML com o programa atual (executável, pasta,
+    PATH e ambiente) e inicia de novo se estava rodando. Agendamentos, histórico e configuração ficam na pasta de dados e não são tocados.
+    A conta do serviço é mantida; trocar de conta ou o modo de início exige `uninstall` + `install`."""
+    _need_windows()
+    d = service_dir()
+    if not (d / f"{SERVICE_ID}.exe").is_file() or status() == "absent":
+        raise RuntimeError("O serviço não está instalado. Use `service install`.")
+    xml_path = d / f"{SERVICE_ID}.xml"
+    old = xml_path.read_text(encoding="utf-8") if xml_path.is_file() else ""
+    new = _new_xml(old)
+    was = status()
+    reasons = update_reasons(old, new)
+    if was in ("running", "starting", "stopping"):
+        log("Parando o serviço (o que está gravando é empacotado)…")
+        code, out = _winsw(["stop"])
+        if _wait_state(("stopped",), 150, sleep) != "stopped":
+            raise RuntimeError("O serviço não parou a tempo" + (f": {out[:200]}" if out else "") + ". Nada foi alterado; tente `service stop` e depois `service update`.")
+    xml_path.write_text(new, encoding="utf-8")
+    log("XML do serviço regravado" + (": " + "; ".join(reasons) if reasons else " (sem mudanças de programa)") + ".")
+    started = False
+    if was in ("running", "starting", "stopping"):
+        log("Iniciando o serviço…")
+        code, out = _winsw(["start"])
+        if code != 0 or _wait_state(("running", "starting"), 60, sleep) not in ("running", "starting"):
+            raise RuntimeError("O serviço foi atualizado, mas não iniciou" + (f": {out[:200]}" if out else "") + ". Use `service start` e veja o registro em service\\DTVRec.err.log.")
+        started = True
+    return {"was": was, "started": started, "reasons": reasons}
 
 
 def control(action: str) -> int:
