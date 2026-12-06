@@ -207,7 +207,7 @@ def test_cut_falls_back_to_preroll_fix_when_margin_fails(sample_mp4, tmp_path, m
     """Sem a margem (MP4Box recuou demais, etc.), o áudio escondido que sobrou no começo é aparado, em vez de ficar segundos de pré-roll."""
     import dtv_tools as T
     calls = []
-    monkeypatch.setattr(T, "apply_audio_margin", lambda *a, **k: ["áudio 2: margem não aplicada (o trecho largo não cobre os pontos de sincronismo)"])
+    monkeypatch.setattr(T, "apply_audio_margin", lambda *a, **k: ["áudio 2: margem não aplicada (o áudio da origem não cobre os pontos de sincronismo necessários)"])
     real = T.fix_audio_preroll
     monkeypatch.setattr(T, "fix_audio_preroll", lambda path, *a, **k: calls.append(path) or real(path, *a, **k))
     out = tmp_path / "o.mp4"

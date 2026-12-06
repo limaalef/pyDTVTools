@@ -1603,6 +1603,18 @@ def _full(version, flags=0):
     return struct.pack(">I", (version << 24) | flags)
 
 
+def _set_track_durations(mdhd, tkhd, mdhd_version, tkhd_version, media_dur, trak_dur):
+    """Grava a duração da mídia (mdhd, em unidades da trilha) e da trilha (tkhd, em unidades do filme), nas versões de 32 ou 64 bits."""
+    if mdhd_version == 0:
+        mdhd.data = mdhd.data[:16] + struct.pack(">I", media_dur) + mdhd.data[20:]
+    else:
+        mdhd.data = mdhd.data[:24] + struct.pack(">Q", media_dur) + mdhd.data[32:]
+    if tkhd_version == 0:
+        tkhd.data = tkhd.data[:20] + struct.pack(">I", trak_dur) + tkhd.data[24:]
+    else:
+        tkhd.data = tkhd.data[:28] + struct.pack(">Q", trak_dur) + tkhd.data[36:]
+
+
 def _rle(values):
     out = []
     for v in values:
@@ -1709,14 +1721,7 @@ def retime_mp4_tracks(path, specs, origin_sec):
                 mdhd.data = mdhd.data[:20] + struct.pack(">I", T) + mdhd.data[24:]
         media_dur = dts_t[-1] + last
         trak_dur = empty + seg
-        if mv_ == 0:
-            mdhd.data = mdhd.data[:16] + struct.pack(">I", media_dur) + mdhd.data[20:]
-        else:
-            mdhd.data = mdhd.data[:24] + struct.pack(">Q", media_dur) + mdhd.data[32:]
-        if tv == 0:
-            tkhd.data = tkhd.data[:20] + struct.pack(">I", trak_dur) + tkhd.data[24:]
-        else:
-            tkhd.data = tkhd.data[:28] + struct.pack(">Q", trak_dur) + tkhd.data[36:]
+        _set_track_durations(mdhd, tkhd, mv_, tv, media_dur, trak_dur)
         track_durs.append(trak_dur)
         result[tid] = "ok"
     if not any(r == "ok" for r in result.values()):
@@ -1902,14 +1907,7 @@ def mp4_trim_head(path, plan, dest=None):
             empty_m = 0
         media_dur = dts[-1] + last
         trak_dur = empty_m + seg
-        if mvv == 0:
-            mdhd.data = mdhd.data[:16] + struct.pack(">I", media_dur) + mdhd.data[20:]
-        else:
-            mdhd.data = mdhd.data[:24] + struct.pack(">Q", media_dur) + mdhd.data[32:]
-        if tv == 0:
-            tkhd.data = tkhd.data[:20] + struct.pack(">I", trak_dur) + tkhd.data[24:]
-        else:
-            tkhd.data = tkhd.data[:28] + struct.pack(">Q", trak_dur) + tkhd.data[36:]
+        _set_track_durations(mdhd, tkhd, mvv, tv, media_dur, trak_dur)
         track_durs.append(trak_dur)
         # sample tables (everything the tables carry is rebuilt; the sample description and the grouping descriptions stay)
         keep = [k for k in stbl.kids if k.t in (b"stsd", b"sgpd")]
@@ -4775,7 +4773,7 @@ def av_fix(out_mp4, rel, limit_ms=0.5):
                 r["note"] = "medição ambígua (áudio idêntico, por exemplo silêncio digital): não corrigido"
                 continue
             if r["ent"] is None:
-                r["note"] = "sem lista de edição na saída: não dá para corrigir"
+                r["note"] = "o arquivo de saída não permite este ajuste: não corrigido"
                 continue
             new_mt = r["mt"] + int(round(d / 1000.0 * r["ts"]))
             if new_mt < 0:
@@ -4904,7 +4902,7 @@ def apply_audio_margin(mp4box, src, out, t_in, src_tables=None, offset_ms=0.0):
             continue
         tag = f"áudio {r['id']}"
         if r.get("i0") is None or r.get("amb"):
-            lines.append(f"{tag}: margem não aplicada (não casei o áudio do corte com a origem)")
+            lines.append(f"{tag}: margem não aplicada (não foi possível localizar no arquivo de origem o áudio deste corte)")
             continue
         st = next((t for t in src_t if t["id"] == r["id"]), None)
         ot = next((t for t in mp4_tables(out) if t["id"] == r["id"]), None)
@@ -4946,12 +4944,12 @@ def apply_audio_margin(mp4box, src, out, t_in, src_tables=None, offset_ms=0.0):
             box.run([mp4box, "-splitx", f"{tA:.4f}:{tB:.4f}", "wide_a.mp4", "-out", "wide_b.mp4"], f"{tag}: trecho largo", tail)
             wt = next((t for t in mp4_tables(str(box.dir / "wide_b.mp4")) if t["handler"] == "soun"), None)
             if wt is None or not wt["sizes"]:
-                lines.append(f"{tag}: margem não aplicada (o trecho largo saiu vazio)")
+                lines.append(f"{tag}: margem não aplicada (a origem não tem áudio ao redor do corte)")
                 continue
             # o MP4Box pode começar o trecho antes do pedido (recua até um ponto de acesso que ele reconhece): procura para trás, bem além de j0
             k0 = next((k for k in range(j0 + 4, max(-1, j0 - 4 * MARGIN_WINDOW), -1) if st["sizes"][k:k + 6] == wt["sizes"][:6]), None)
             if k0 is None or k0 + len(wt["sizes"]) - 1 < j1 or k0 > j0:
-                lines.append(f"{tag}: margem não aplicada (o trecho largo não cobre os pontos de sincronismo)")
+                lines.append(f"{tag}: margem não aplicada (o áudio da origem não cobre os pontos de sincronismo necessários)")
                 continue
             want0 = mp4_present(ot, 0) - (dts[r["i0"]] - dts[k0]) / ts + shift_ms / 1000.0   # onde a 1ª amostra do trecho largo deve tocar
             box.run([mp4box, "-rem", str(r["id"]), i_out, "-out", "no_audio.mp4"], f"{tag}: troca", tail)
@@ -4991,11 +4989,11 @@ def apply_audio_margin(mp4box, src, out, t_in, src_tables=None, offset_ms=0.0):
             sil0, _, ent_ = mp4_edit_info(at)
             sil1 = max(0.0, v_end - sil0 - ent_["seg"] / at["mvts"]) if ent_ is not None else 0.0
             gaps = [f"{x:.2f} s {w}" for x, w in ((sil0, "no começo"), (sil1, "no fim")) if x > 0.005]
-            lines.append(f"{tag}: atraso manual de {offset_ms:+g} ms aplicado escolhendo o trecho na origem, "
+            lines.append(f"{tag}: atraso manual de {offset_ms:+g} ms aplicado (áudio {'mais tarde' if offset_ms > 0 else 'mais cedo'} que o vídeo), "
                          + (f"sem silêncio" if not gaps else "com silêncio só onde a origem não tem áudio (" + ", ".join(gaps) + ")")
-                         + f" (margem de {(dts[i0] - dts[j0]) / ts:.2f} s antes e {(dts[j1] - dts[i1]) / ts:.2f} s depois, escondida pela lista de edição)")
+                         + f" (margem de {(dts[i0] - dts[j0]) / ts:.2f} s antes e {(dts[j1] - dts[i1]) / ts:.2f} s depois, sem ser reproduzida)")
             continue
-        lines.append(f"{tag}: margem de {(dts[i0] - dts[j0]) / ts:.2f} s antes e {(dts[j1] - dts[i1]) / ts:.2f} s depois (escondida pela lista de edição)")
+        lines.append(f"{tag}: margem de {(dts[i0] - dts[j0]) / ts:.2f} s antes e {(dts[j1] - dts[i1]) / ts:.2f} s depois (sem ser reproduzida)")
     return lines
 
 
@@ -5854,7 +5852,8 @@ def _find_box(data, target):
 
 
 def parse_init_file(init_path):
-    data = open(init_path, "rb").read()
+    with open(init_path, "rb") as f:
+        data = f.read()
     timescale = 90000
     mdhd = _find_box(data, b"mdhd")
     if mdhd:
@@ -5878,7 +5877,8 @@ def parse_init_file(init_path):
 
 def parse_m4s_file(m4s_path, default_dur=0):
     """[(pts, dts, payload)] of every sample of a media segment (ticks of the track timescale)."""
-    data = open(m4s_path, "rb").read()
+    with open(m4s_path, "rb") as f:
+        data = f.read()
     samples = []
     boxes = [(bt, ps, be) for bt, ps, be in mp4_iter(data)]
     for i, (bt, ps, be) in enumerate(boxes):
