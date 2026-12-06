@@ -1032,8 +1032,11 @@ class CutPage(Page):
         go.content.addLayout(fo)
         self.output = FileEdit("save", VIDEO_FILTER, "<nome>_cut_<início>_<fim>.mp4 ao lado do original", key="cut_out")
         self.noav = QCheckBox("Só medir a sincronia A/V, sem corrigir")
+        self.aoff = self.spin(-30000, 30000, 0, 10, suffix=" ms")
+        self.aoff.setToolTip("Atraso do áudio em relação ao vídeo; o vídeo não muda. Positivo atrasa o áudio (corte de 30 s a 40 s com +5000 ms usa o áudio de 25 s a 35 s); negativo adianta (-5000 ms usa o de 35 s a 45 s). As margens ficam em volta do trecho deslocado; só falta áudio onde a própria origem acaba.")
         self.overwrite = QCheckBox("Substituir arquivos existentes")
         fo.addRow("Arquivo de saída", self.output)
+        fo.addRow("Atraso do áudio", self.aoff)
         fo.addRow("", self.noav)
         fo.addRow("", self.overwrite)
         wl.addWidget(go)
@@ -1197,6 +1200,9 @@ class CutPage(Page):
             lines = res.get("sync") or []
             if lines:
                 lb = QLabel("\n".join(lines))
+                lb.setWordWrap(True)                                   # linhas longas quebram em vez de sair cortadas no painel
+                lb.setMinimumWidth(0)
+                lb.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum)
                 lb.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
                 self.win.panel.result.add_extra(lb, "Sincronia A/V")
             return
@@ -1293,6 +1299,8 @@ class CutPage(Page):
             a += ["-o", self.output.text()]
         if self.noav.isChecked():
             a.append("--no-av-fix")
+        if self.aoff.value():
+            a += ["--audio-offset", str(self.aoff.value())]
         if self.overwrite.isChecked():
             a.append("--overwrite")
         a += self.extra("mp4-cut")

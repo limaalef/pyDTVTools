@@ -4888,11 +4888,12 @@ def _elst_seg_patch(path, ent, seg_ticks):
         f.write(struct.pack(">Q" if ent["sz"] == 8 else ">I", int(seg_ticks)))
 
 
-def apply_audio_margin(mp4box, src, out, t_in, src_tables=None):
+def apply_audio_margin(mp4box, src, out, t_in, src_tables=None, offset_ms=0.0):
     """
-    Dá à(s) trilha(s) de áudio de um corte (feito com mp4box -splitx) a margem de um ponto de sincronismo antes e outro depois, sem mudar
-    o que toca: as amostras extras ficam fora da lista de edição (início e fim). Quem lê as amostras (mpeghDecoder) recebe o áudio com
-    contexto completo e depois apara no tamanho do vídeo. Devolve a lista de linhas para o relatório.
+    offset_ms: atraso manual do ÁUDIO em relação ao vídeo, em ms (o vídeo não muda). Positivo = áudio mais tarde: corte de 30 s a 40 s com
+    +5000 ms usa o áudio de 25 s a 35 s (toca 5 s depois); negativo = áudio mais cedo (-5000 usa o de 35 s a 45 s). O trecho é escolhido na
+    ORIGEM (nada de silêncio por empurrar o que já estava no corte), começa num ponto de sincronismo e leva as margens de sempre, só
+    que em volta do trecho deslocado, escondidas pela lista de edição; só falta áudio onde a própria origem acaba.
     """
     src, out = str(src), str(out)
     src_t = src_tables or mp4_tables(src)
@@ -4911,9 +4912,26 @@ def apply_audio_margin(mp4box, src, out, t_in, src_tables=None):
             continue
         i0, n_out = r["i0"], len(ot["sizes"])
         i1 = i0 + n_out - 1
+        # O MP4Box pode ter deixado no começo do corte muito áudio que nem toca (pré-roll escondido, às vezes segundos). A margem é
+        # planejada a partir da amostra que toca no instante 0, e não da 1ª do arquivo, para não arrastar esse excesso.
+        k_play = max((k for k in range(min(n_out, 4000)) if mp4_present(ot, k) <= 0.0005), default=0)
+        i0 += k_play
+        shift_ms = float(offset_ms or 0)                                 # atraso do áudio: + = mais tarde (janela da origem mais atrás)
+        if shift_ms:                                                     # janela da origem que passa a tocar de 0 ao fim do vídeo
+            shift_t = int(round(shift_ms / 1000.0 * st["ts"]))
+            dts_s = st["dts"]
+            n_s = len(dts_s)
+            a_end = dts_s[-1] + (dts_s[-1] - dts_s[-2] if n_s > 1 else 0)
+            want_a, want_b = dts_s[i0] - shift_t, dts_s[i1] - shift_t
+            if want_a >= a_end or want_b < dts_s[0]:
+                lines.append(f"{tag}: atraso manual de {offset_ms:+g} ms não aplicado (levaria o trecho para fora do áudio da origem, "
+                             f"que tem {a_end / st['ts']:.1f} s); o corte ficou como estava")
+                continue
+            i0 = max((k for k in range(n_s) if dts_s[k] <= dts_s[i0] - shift_t), default=0)
+            i1 = min((k for k in range(n_s - 1, -1, -1) if dts_s[k] >= dts_s[i1] - shift_t), default=n_s - 1)
         cands = audio_margin_candidates(src, st, i0 - MARGIN_WINDOW, i1 + MARGIN_WINDOW)
         j0, j1 = plan_audio_margin(cands, i0, i1, len(st["sizes"]))
-        if (j0, j1) == (i0, i1):
+        if (j0, j1) == (i0, i1) and not shift_ms:
             lines.append(f"{tag}: sem ponto de sincronismo extra para usar como margem")
             continue
         ts, dts = st["ts"], st["dts"]
@@ -4930,11 +4948,12 @@ def apply_audio_margin(mp4box, src, out, t_in, src_tables=None):
             if wt is None or not wt["sizes"]:
                 lines.append(f"{tag}: margem não aplicada (o trecho largo saiu vazio)")
                 continue
-            k0 = next((k for k in range(max(0, j0 - 4), j0 + 5) if st["sizes"][k:k + 6] == wt["sizes"][:6]), None)
+            # o MP4Box pode começar o trecho antes do pedido (recua até um ponto de acesso que ele reconhece): procura para trás, bem além de j0
+            k0 = next((k for k in range(j0 + 4, max(-1, j0 - 4 * MARGIN_WINDOW), -1) if st["sizes"][k:k + 6] == wt["sizes"][:6]), None)
             if k0 is None or k0 + len(wt["sizes"]) - 1 < j1 or k0 > j0:
                 lines.append(f"{tag}: margem não aplicada (o trecho largo não cobre os pontos de sincronismo)")
                 continue
-            want0 = mp4_present(ot, 0) - (dts[i0] - dts[k0]) / ts           # onde a 1ª amostra do trecho largo deve tocar
+            want0 = mp4_present(ot, 0) - (dts[r["i0"]] - dts[k0]) / ts + shift_ms / 1000.0   # onde a 1ª amostra do trecho largo deve tocar
             box.run([mp4box, "-rem", str(r["id"]), i_out, "-out", "no_audio.mp4"], f"{tag}: troca", tail)
             box.run([mp4box, "-add", f"wide_b.mp4#audio:delay={round(want0 * 1000)}", "no_audio.mp4", "-out", o_new], f"{tag}: montagem", tail)
         try:
@@ -4966,6 +4985,15 @@ def apply_audio_margin(mp4box, src, out, t_in, src_tables=None):
         except Exception as e:
             Path(new).unlink(missing_ok=True)
             lines.append(f"{tag}: margem não aplicada ({type(e).__name__}: {e}); o corte ficou como estava")
+            continue
+        if shift_ms:
+            at = next(t for t in mp4_tables(out) if t["id"] == r["id"])
+            sil0, _, ent_ = mp4_edit_info(at)
+            sil1 = max(0.0, v_end - sil0 - ent_["seg"] / at["mvts"]) if ent_ is not None else 0.0
+            gaps = [f"{x:.2f} s {w}" for x, w in ((sil0, "no começo"), (sil1, "no fim")) if x > 0.005]
+            lines.append(f"{tag}: atraso manual de {offset_ms:+g} ms aplicado escolhendo o trecho na origem, "
+                         + (f"sem silêncio" if not gaps else "com silêncio só onde a origem não tem áudio (" + ", ".join(gaps) + ")")
+                         + f" (margem de {(dts[i0] - dts[j0]) / ts:.2f} s antes e {(dts[j1] - dts[i1]) / ts:.2f} s depois, escondida pela lista de edição)")
             continue
         lines.append(f"{tag}: margem de {(dts[i0] - dts[j0]) / ts:.2f} s antes e {(dts[j1] - dts[i1]) / ts:.2f} s depois (escondida pela lista de edição)")
     return lines
@@ -5068,11 +5096,27 @@ def cmd_mp4_cut(a):
         idx = next(k for k, o in enumerate(outs) if str(o) == m["path"])
         lines, _ = av_check(str(src), m["path"], cuts[idx][0], cuts[idx][2], fix=not a.no_av_fix, src_tables=src_tables)
         sync_lines += [f"#{idx + 1}: {x}" for x in lines]
-        if getattr(a, "audio_margin", True) and not a.no_av_fix:
+        if getattr(a, "audio_offset", 0):                                # atraso manual: o trecho de áudio é escolhido na origem, já deslocado
             try:
-                sync_lines += [f"#{idx + 1}: {x}" for x in apply_audio_margin(mp4box, src, m["path"], cuts[idx][0], src_tables)]
+                sync_lines += [f"#{idx + 1}: {x}" for x in apply_audio_margin(mp4box, src, m["path"], cuts[idx][0], src_tables, a.audio_offset)]
+            except Exception as e_:
+                note(f"#{idx + 1}: não consegui aplicar o atraso manual do áudio ({type(e_).__name__}: {e_}).")
+        elif getattr(a, "audio_margin", True) and not a.no_av_fix:
+            try:
+                ml = apply_audio_margin(mp4box, src, m["path"], cuts[idx][0], src_tables)
+                sync_lines += [f"#{idx + 1}: {x}" for x in ml]
+                if any("margem não aplicada" in x for x in ml):          # sem a margem, o áudio escondido que o MP4Box deixou não pode ficar
+                    pre = fix_audio_preroll(m["path"])
+                    if pre:
+                        sync_lines.append(f"#{idx + 1}: {pre['text']}")
             except Exception as e_:
                 note(f"#{idx + 1}: não consegui aplicar a margem de áudio ({type(e_).__name__}: {e_}).")
+                try:
+                    pre = fix_audio_preroll(m["path"])
+                    if pre:
+                        sync_lines.append(f"#{idx + 1}: {pre['text']}")
+                except Exception as e2_:
+                    note(f"#{idx + 1}: nem o pré-roll do áudio foi corrigido ({type(e2_).__name__}: {e2_}).")
         elif not a.no_av_fix:
             try:
                 pre = fix_audio_preroll(m["path"])
@@ -9401,6 +9445,11 @@ def build_parser():
                             "the hidden pre-roll lasts)")
     s_cut.add_argument("--no-av-fix", "--sem-ajuste-av", dest="no_av_fix", action="store_true",
                        help="only measure the A/V sync after the cut, do not fix the output edit list")
+    s_cut.add_argument("--audio-offset", "--atraso-audio", dest="audio_offset", type=float, default=0.0, metavar="MS",
+                       help="manual audio delay in ms; the video is not touched. Positive = audio later (cut 30s-40s with +5000 uses the source audio "
+                            "of 25s-35s), negative = audio earlier (-5000 uses 35s-45s). The audio is picked from the source, margins are kept "
+                            "around the shifted window, hidden by the edit list; silence only where the source itself has no audio; "
+                            "nothing is re-encoded")
     s_cut.add_argument("--overwrite", action="store_true")
     machine_flags(s_cut)
     s_cut.add_argument("-v", "--verbose", action="store_true")

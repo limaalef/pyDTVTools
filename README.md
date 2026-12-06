@@ -227,6 +227,7 @@ python dtv_tools.py mp4-cut ENTRADA.mp4 --list-idr
 | `--list-idr` | Só lista os pontos de corte; não grava nada |
 | `-o`, `--output` | Arquivo de saída. Com vários cortes, `_01`, `_02`... é acrescentado ao nome |
 | `--no-av-fix` | Só mede o sincronismo após o corte; não reescreve a edit list |
+| `--audio-offset MS` (`--atraso-audio`) | Atraso manual do áudio em ms; o vídeo não muda (padrão 0). Positivo atrasa o áudio: corte de 30 s a 40 s com `+5000` usa o áudio de 25 s a 35 s da origem; negativo adianta (`-5000` usa o de 35 s a 45 s). O áudio é escolhido na origem, com as margens em volta do trecho deslocado (escondidas pela lista de edição); só falta áudio onde a própria origem acaba (o relatório diz quanto). Não recodifica; na interface é o campo "Atraso do áudio" em Saída |
 | `--no-audio-margin` | Corta o áudio como antes. Por padrão ele ganha um ponto de sincronismo MPEG-H antes e outro depois do corte, escondidos pela edit list (para a recodificação não perder pedaço); em players o início pode ficar parado |
 | `--overwrite` | Substitui as saídas existentes |
  

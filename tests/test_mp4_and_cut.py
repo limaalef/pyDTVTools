@@ -145,3 +145,72 @@ def test_encode_audio_keeps_the_playable_span(tmp_path):
     T.encode_audio("ffmpeg", wav, out, "aac", None, 8.0, trim_s=2.0)     # dur = trecho que toca; o início aparado não faz parte dele
     d = T.media_duration("ffmpeg", out)
     assert 7.9 <= d <= 8.1, d
+
+
+# ── atraso manual do áudio no corte ──
+def _audio_play(path):
+    """(silêncio no começo, duração que toca do áudio, duração que toca do vídeo) em segundos."""
+    tabs = d.mp4_tables(str(path))
+    a = next(t for t in tabs if t["handler"] == "soun")
+    v = next(t for t in tabs if t["handler"] == "vide")
+    empty = d.mp4_edit_info(a)[0]
+    return empty, sum(e["seg"] for e in a["elst"]) / a["mvts"], sum(e["seg"] for e in v["elst"]) / v["mvts"]
+
+
+@need_mp4box
+@pytest.mark.parametrize("ms", [300, -300, 2500, -2500])
+def test_cut_manual_audio_offset_picks_audio_from_source_without_gaps(sample_mp4, tmp_path, ms):
+    out = tmp_path / "o.mp4"
+    rc, text, ev = run_cli("mp4-cut", sample_mp4, "-s", "6", "-e", "14", "-o", out, "--audio-offset", str(ms), "--progress-json")
+    assert rc == 0, text
+    sync = [e for e in ev if e["type"] == "result"][0]["sync"]
+    assert any("atraso manual" in x and "sem silêncio" in x for x in sync), sync
+    rel, _ = d.av_measure(str(sample_mp4), str(out), 8.0)
+    drift = next(r["drift_ms"] for r in rel if r["handler"] == "soun")
+    assert drift == pytest.approx(ms, abs=2.0)                       # +ms = áudio ms mais tarde que na origem (pega o de ms antes)
+    empty, a_len, v_len = _audio_play(out)
+    assert empty == 0                                                # nada de silêncio no começo
+    assert a_len == pytest.approx(v_len, abs=0.002)                  # e o áudio vai até o fim do vídeo
+    assert _pts(out)[0] == pytest.approx(0.0, abs=0.1)               # o vídeo não mexe
+
+
+@need_mp4box
+def test_cut_manual_audio_offset_works_without_audio_margin_and_zero_is_default(sample_mp4, tmp_path):
+    out = tmp_path / "o.mp4"
+    rc, text, ev = run_cli("mp4-cut", sample_mp4, "-s", "6", "-e", "14", "-o", out, "--no-audio-margin", "--audio-offset", "120", "--progress-json")
+    assert rc == 0, text
+    rel, _ = d.av_measure(str(sample_mp4), str(out), 8.0)
+    assert next(r["drift_ms"] for r in rel if r["handler"] == "soun") == pytest.approx(120, abs=2.0)
+    assert _audio_play(out)[0] == 0
+    p = d.build_parser()
+    assert p.parse_args(["mp4-cut", "x.mp4"]).audio_offset == 0.0
+    assert p.parse_args(["mp4-cut", "x.mp4", "--audio-offset", "-120"]).audio_offset == -120.0
+    assert p.parse_args(["mp4-cut", "x.mp4", "--atraso-audio", "35.5"]).audio_offset == 35.5
+
+
+@need_mp4box
+def test_cut_manual_audio_offset_beyond_source_is_reported_not_silent(sample_mp4, tmp_path):
+    out = tmp_path / "o.mp4"
+    rc, text, ev = run_cli("mp4-cut", sample_mp4, "-s", "6", "-e", "14", "-o", out, "--audio-offset", "30000", "--progress-json")
+    assert rc == 0, text
+    sync = [e for e in ev if e["type"] == "result"][0]["sync"]
+    assert any("fora do áudio da origem" in x for x in sync), sync
+    # perto do começo: a origem não tem áudio antes de 0, então o relatório diz quanto fica em silêncio
+    out2 = tmp_path / "o2.mp4"
+    rc, text, ev = run_cli("mp4-cut", sample_mp4, "-s", "0", "-e", "8", "-o", out2, "--audio-offset", "800", "--progress-json")
+    sync = [e for e in ev if e["type"] == "result"][0]["sync"]
+    assert any("silêncio só onde a origem não tem áudio" in x for x in sync), sync
+
+
+@need_mp4box
+def test_cut_falls_back_to_preroll_fix_when_margin_fails(sample_mp4, tmp_path, monkeypatch):
+    """Sem a margem (MP4Box recuou demais, etc.), o áudio escondido que sobrou no começo é aparado, em vez de ficar segundos de pré-roll."""
+    import dtv_tools as T
+    calls = []
+    monkeypatch.setattr(T, "apply_audio_margin", lambda *a, **k: ["áudio 2: margem não aplicada (o trecho largo não cobre os pontos de sincronismo)"])
+    real = T.fix_audio_preroll
+    monkeypatch.setattr(T, "fix_audio_preroll", lambda path, *a, **k: calls.append(path) or real(path, *a, **k))
+    out = tmp_path / "o.mp4"
+    args = T.build_parser().parse_args(["mp4-cut", str(sample_mp4), "-s", "6", "-e", "14", "-o", str(out)])
+    T.cmd_mp4_cut(args)
+    assert calls == [str(out)] and out.exists()

@@ -334,6 +334,17 @@ for key in ("dark", "light", "dark", "light"):
         if (icon_rgb() > 128) == (key == "dark"): break
         wait(50)
     check(f"ícone acompanha o tema forçado ({key})", (icon_rgb() > 128) == (key == "dark"))
+cp_ = w.pages["cut"]; cp_.input.setText(f1); cp_.cuts = [{"s": "1", "e": "2", "a": 1.0, "b": 2.0}]
+_long = "áudio 2: margem não aplicada (o trecho largo não cobre os pontos de sincronismo) " * 4
+cp_.handle_result(type("J", (), {"kind": "mp4-cut"})(), {"sync": [_long]})
+from PySide6.QtWidgets import QLabel as _QL
+_lb = next(x for x in w.panel.result.findChildren(_QL) if x.text().startswith("áudio 2: margem não aplicada"))
+check("painel: o texto da sincronia A/V quebra linha", _lb.wordWrap())
+check("painel: o texto da sincronia A/V não ultrapassa a largura do painel", _lb.sizeHint().width() <= w.panel.width() or _lb.minimumSizeHint().width() <= 60)
+check("corte: sem atraso manual a opção não é enviada", "--audio-offset" not in cp_.build_jobs()[0].args)
+cp_.aoff.setValue(-120)
+ca_ = cp_.build_jobs()[0].args
+check("corte: o atraso manual do áudio vai como --audio-offset", "--audio-offset" in ca_ and float(ca_[ca_.index("--audio-offset") + 1]) == -120)
 w.close()
 
 # --- 2. fila de 2 arquivos
