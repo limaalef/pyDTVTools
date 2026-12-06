@@ -258,7 +258,7 @@ class CardBox(QFrame):
     def colors(w: QWidget):
         pal = w.palette()
         R = QPalette.ColorRole
-        win, fg = pal.color(R.Window), pal.color(R.WindowText)
+        win = pal.color(R.Window)
         dark = win.lightness() < 128
         # Translúcidos (como as camadas do Windows 11): o que está atrás (Mica ou a cor da janela) aparece através do cartão
         fill = QColor(255, 255, 255, 17) if dark else QColor(255, 255, 255, 150)

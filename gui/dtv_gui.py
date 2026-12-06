@@ -2601,7 +2601,6 @@ class ToolsPage(Page):
         if job.kind == "fetch-tool":
             self._fetched(res)
             return
-        c = Colors(self)
         for t in res.get("tools", []):
             r = self.rows.get(t["key"])
             if not r:
@@ -3592,7 +3591,7 @@ class MainWindow(QMainWindow):
             self.panel.move(self.center.width(), 0)
             self.panel.show()
             self.panel.raise_()
-        a, b = self.panel.pos().x(), (x if on else self.center.width())
+        b = x if on else self.center.width()
         if animate and self.isVisible():
             self._drawer_anim.setStartValue(self.panel.pos())
             self._drawer_anim.setEndValue(type(self.panel.pos())(b, 0))

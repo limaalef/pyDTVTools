@@ -71,16 +71,12 @@ class Fail(Exception):
 
 # ──────────────────────────── output plumbing / child processes ────────────────────────────
 _LOCK = threading.RLock()
-_OUT_HOOK = None          # function(str) set by a live panel that owns the terminal (dash-capture)
 _PROCS: set = set()
 _PROC_LOCK = threading.Lock()
 
 
 def _out(msg):
-    hook = _OUT_HOOK
-    if hook is not None:
-        hook(msg)
-    elif JSONL:     # nothing but events may reach stdout in --json mode
+    if JSONL:     # nothing but events may reach stdout in --json mode
         _emit({"type": "log", "level": "info", "msg": str(msg)})
     else:
         print(msg, flush=True)
@@ -3779,6 +3775,61 @@ def _create_silence_wav(ffmpeg, out_wav, duration_s, cicp):
     sp_run(cmd, capture_output=True, text=True, errors="replace", **NOWIN)
 
 
+def _decoder_cmd(dec, src, out, cicp, a):
+    """Linha de comando do mpeghDecoder para decodificar `src` em `out` no layout `cicp`, com o efeito de DRC e o loudness pedidos."""
+    cmd = [dec, "-if", str(src), "-of", str(out), "-tl", str(cicp), "-dse", str(a.drc_effect)]
+    if a.target_loudness:
+        cmd += ["-rl", str(a.target_loudness)]
+    return cmd
+
+
+def _wav_ok(path, min_bytes=100):
+    p = Path(path)
+    return p.is_file() and p.stat().st_size >= min_bytes
+
+
+def _decode_rest_and_merge(dec, ffmpeg, mp4box, audio, wav, cicp, script, states, target_kind, target_id, carrier_pid, dur, a, *,
+                           resume_sec, head_wav=None, head_secs=0.0):
+    """
+    Decodifica o áudio a partir de `resume_sec` (num trecho que o decodificador consegue ler) e junta ao que já foi decodificado:
+    [head_wav] + silêncio do buraco (de head_secs até resume_sec) + resto, tudo com a duração total `dur`. Sem head_wav, o começo inteiro
+    até resume_sec vira silêncio. O resultado substitui `wav`. Devolve True se juntou; em qualquer falha deixa `wav` como estava e devolve False.
+    """
+    tail_mp4, tail_wav = (Path(wav).with_suffix(x) for x in (".tail.mp4", ".tail.wav"))
+    tail_script, merged_wav = (Path(wav).with_suffix(x) for x in (".tail.xml", ".merged.wav"))
+    try:
+        if not (mp4box_splitx(mp4box, audio, resume_sec, dur + 10, tail_mp4) and _wav_ok(tail_mp4)):
+            return False
+        cmd = _decoder_cmd(dec, tail_mp4, tail_wav, cicp, a)
+        if script and action_script_for_target(tail_script, states, target_kind, target_id, carrier_pid, a.uim_version, a.sleep_mode,
+                                               start_offset_frame=int(resume_sec / MPEGH_FRAME_S)):
+            cmd += ["-script", str(tail_script)]
+        sp_run(cmd, capture_output=True, text=True, errors="replace", **NOWIN)
+        if not _wav_ok(tail_wav) or wav_info(tail_wav, fallback_ch=CICP_CH[cicp])[0] < 0.5:
+            return False
+        ch = CICP_CH[cicp]
+        layout = FF_LAYOUT.get(cicp, f"{ch}c")
+        gap = resume_sec - (head_secs if head_wav else 0.0)
+        parts = ([["-ignore_length", "1", "-i", str(wav)]] if head_wav else [])
+        if gap > 0.02:
+            parts.append(["-f", "lavfi", "-t", f"{gap:.3f}", "-i", f"anullsrc=channel_layout={layout}:sample_rate=48000"])
+        parts.append(["-ignore_length", "1", "-i", str(tail_wav)])
+        fc = "".join(f"[{k}:a]" for k in range(len(parts))) + f"concat=n={len(parts)}:v=0:a=1,apad[out]"
+        cmd_m = [ffmpeg, "-hide_banner", "-y", "-v", "error", *[x for p_ in parts for x in p_],
+                 "-filter_complex", fc, "-map", "[out]", "-t", f"{dur:.3f}", "-rf64", "auto", "-c:a", "pcm_s24le", str(merged_wav)]
+        if sp_run(cmd_m, capture_output=True, text=True, errors="replace", **NOWIN).returncode != 0 or not _wav_ok(merged_wav):
+            return False
+        merged_wav.replace(wav)
+        wav_info(wav, fallback_ch=CICP_CH[cicp])
+        return True
+    except Exception as e:
+        log(f"Não foi possível decodificar e juntar o restante do áudio: {type(e).__name__}: {e}")
+        return False
+    finally:
+        for fp in (tail_mp4, tail_wav, tail_script, merged_wav):
+            fp.unlink(missing_ok=True)
+
+
 def decode_one(dec, ffmpeg, mp4box, audio, wav, cicp, script, states, target_kind, target_id, carrier_pid, dur, a):
     """
     Decodifica um preset/grupo com proteção completa contra falhas de stream (ex: Error [440039] Unable to process data):
@@ -3788,15 +3839,13 @@ def decode_one(dec, ffmpeg, mp4box, audio, wav, cicp, script, states, target_kin
     3. Se ainda restar vídeo após o ponto de falha, avança além do trecho sem preset/corrompido, decodifica o restante
        e junta tudo mantendo a sincronia. Caso falhe no início, preenche o trecho inválido e prossegue.
     """
-    cmd = [dec, "-if", str(audio), "-of", str(wav), "-tl", str(cicp), "-dse", str(a.drc_effect)]
-    if a.target_loudness:
-        cmd += ["-rl", str(a.target_loudness)]
+    cmd = _decoder_cmd(dec, audio, wav, cicp, a)
     if script:
         cmd += ["-script", str(script)]
     log("$ " + subprocess.list2cmdline(cmd))
     r = sp_run(cmd, capture_output=True, text=True, errors="replace", **NOWIN)
 
-    ok_file = Path(wav).is_file() and Path(wav).stat().st_size >= 100
+    ok_file = _wav_ok(wav)
     if r.returncode == 0 and ok_file:
         wav_info(wav, fallback_ch=CICP_CH[cicp])
         return None
@@ -3805,12 +3854,10 @@ def decode_one(dec, ffmpeg, mp4box, audio, wav, cicp, script, states, target_kin
     tail = (out_text.strip().splitlines() or ["sem mensagem"])[-1][:200]
 
     if not ok_file and script:
-        cmd_ns = [dec, "-if", str(audio), "-of", str(wav), "-tl", str(cicp), "-dse", str(a.drc_effect)]
-        if a.target_loudness:
-            cmd_ns += ["-rl", str(a.target_loudness)]
+        cmd_ns = _decoder_cmd(dec, audio, wav, cicp, a)
         log("$ " + subprocess.list2cmdline(cmd_ns))
         r2 = sp_run(cmd_ns, capture_output=True, text=True, errors="replace", **NOWIN)
-        ok_file = Path(wav).is_file() and Path(wav).stat().st_size >= 100
+        ok_file = _wav_ok(wav)
         if r2.returncode == 0 and ok_file:
             wav_info(wav, fallback_ch=CICP_CH[cicp])
             return {"cut": dur or 0.0, "recovered": True, "error": "Decodificado com cena nativa após falha no script de ação."}
@@ -3832,56 +3879,10 @@ def decode_one(dec, ffmpeg, mp4box, audio, wav, cicp, script, states, target_kin
                         next_valid_sec = st["frame"] * MPEGH_FRAME_S
                         break
             resume_sec = next_valid_sec if (next_valid_sec and next_valid_sec > secs) else (max(secs, err_sec) + 2.0)
-            if resume_sec < dur - 1.0:
-                tail_mp4 = Path(wav).with_suffix(".tail.mp4")
-                tail_wav = Path(wav).with_suffix(".tail.wav")
-                tail_script = Path(wav).with_suffix(".tail.xml")
-                merged_wav = Path(wav).with_suffix(".merged.wav")
-                try:
-                    split_ok = mp4box_splitx(mp4box, audio, resume_sec, dur + 10, tail_mp4)
-                    if split_ok and tail_mp4.is_file() and tail_mp4.stat().st_size > 100:
-                        cmd_t = [dec, "-if", str(tail_mp4), "-of", str(tail_wav), "-tl", str(cicp), "-dse", str(a.drc_effect)]
-                        if a.target_loudness:
-                            cmd_t += ["-rl", str(a.target_loudness)]
-                        resume_frame = int(resume_sec / MPEGH_FRAME_S)
-                        if script and action_script_for_target(tail_script, states, target_kind, target_id, carrier_pid, a.uim_version, a.sleep_mode, start_offset_frame=resume_frame):
-                            cmd_t += ["-script", str(tail_script)]
-                        sp_run(cmd_t, capture_output=True, text=True, errors="replace", **NOWIN)
-                        if tail_wav.is_file() and tail_wav.stat().st_size >= 100:
-                            t_secs, _ = wav_info(tail_wav, fallback_ch=CICP_CH[cicp])
-                            if t_secs >= 0.5:
-                                gap_s = max(0.0, resume_sec - secs)
-                                ch = CICP_CH[cicp]
-                                layout = FF_LAYOUT.get(cicp, f"{ch}c")
-                                if gap_s > 0.02:
-                                    fc = "[0:a][1:a][2:a]concat=n=3:v=0:a=1,apad[out]"
-                                    cmd_m = [
-                                        ffmpeg, "-hide_banner", "-y", "-v", "error",
-                                        "-ignore_length", "1", "-i", str(wav),
-                                        "-f", "lavfi", "-t", f"{gap_s:.3f}", "-i", f"anullsrc=channel_layout={layout}:sample_rate=48000",
-                                        "-ignore_length", "1", "-i", str(tail_wav),
-                                        "-filter_complex", fc, "-map", "[out]", "-t", f"{dur:.3f}",
-                                        "-rf64", "auto", "-c:a", "pcm_s24le", str(merged_wav)
-                                    ]
-                                else:
-                                    fc = "[0:a][1:a]concat=n=2:v=0:a=1,apad[out]"
-                                    cmd_m = [
-                                        ffmpeg, "-hide_banner", "-y", "-v", "error",
-                                        "-ignore_length", "1", "-i", str(wav),
-                                        "-ignore_length", "1", "-i", str(tail_wav),
-                                        "-filter_complex", fc, "-map", "[out]", "-t", f"{dur:.3f}",
-                                        "-rf64", "auto", "-c:a", "pcm_s24le", str(merged_wav)
-                                    ]
-                                mr = sp_run(cmd_m, capture_output=True, text=True, errors="replace", **NOWIN)
-                                if mr.returncode == 0 and merged_wav.is_file() and merged_wav.stat().st_size > 100:
-                                    merged_wav.replace(wav)
-                                    wav_info(wav, fallback_ch=CICP_CH[cicp])
-                                    return {"cut": secs, "resumed": resume_sec, "error": tail}
-                except Exception:
-                    pass
-                finally:
-                    for fp in (tail_mp4, tail_wav, tail_script, merged_wav):
-                        fp.unlink(missing_ok=True)
+            if resume_sec < dur - 1.0 and _decode_rest_and_merge(
+                    dec, ffmpeg, mp4box, audio, wav, cicp, script, states, target_kind, target_id, carrier_pid, dur, a,
+                    resume_sec=resume_sec, head_wav=wav, head_secs=secs):
+                return {"cut": secs, "resumed": resume_sec, "error": tail}
 
         return {"cut": secs, "error": tail}
 
@@ -3892,47 +3893,13 @@ def decode_one(dec, ffmpeg, mp4box, audio, wav, cicp, script, states, target_kin
                 if st["presets"] and st["frame"] > 0:
                     first_valid_sec = st["frame"] * MPEGH_FRAME_S
                     break
-        if first_valid_sec and first_valid_sec < dur - 1.0 and mp4box:
-            tail_mp4 = Path(wav).with_suffix(".tail.mp4")
-            tail_wav = Path(wav).with_suffix(".tail.wav")
-            tail_script = Path(wav).with_suffix(".tail.xml")
-            merged_wav = Path(wav).with_suffix(".merged.wav")
-            try:
-                split_ok = mp4box_splitx(mp4box, audio, first_valid_sec, dur + 10, tail_mp4)
-                if split_ok and tail_mp4.is_file():
-                    cmd_t = [dec, "-if", str(tail_mp4), "-of", str(tail_wav), "-tl", str(cicp), "-dse", str(a.drc_effect)]
-                    if a.target_loudness:
-                        cmd_t += ["-rl", str(a.target_loudness)]
-                    resume_frame = int(first_valid_sec / MPEGH_FRAME_S)
-                    if script and action_script_for_target(tail_script, states, target_kind, target_id, carrier_pid, a.uim_version, a.sleep_mode, start_offset_frame=resume_frame):
-                        cmd_t += ["-script", str(tail_script)]
-                    sp_run(cmd_t, capture_output=True, text=True, errors="replace", **NOWIN)
-                    if tail_wav.is_file() and tail_wav.stat().st_size >= 100:
-                        t_secs, _ = wav_info(tail_wav, fallback_ch=CICP_CH[cicp])
-                        if t_secs >= 0.5:
-                            ch = CICP_CH[cicp]
-                            layout = FF_LAYOUT.get(cicp, f"{ch}c")
-                            cmd_m = [
-                                ffmpeg, "-hide_banner", "-y", "-v", "error",
-                                "-f", "lavfi", "-t", f"{first_valid_sec:.3f}", "-i", f"anullsrc=channel_layout={layout}:sample_rate=48000",
-                                "-ignore_length", "1", "-i", str(tail_wav),
-                                "-filter_complex", "[0:a][1:a]concat=n=2:v=0:a=1,apad[out]",
-                                "-map", "[out]", "-t", f"{dur:.3f}",
-                                "-rf64", "auto", "-c:a", "pcm_s24le", str(merged_wav)
-                            ]
-                            mr = sp_run(cmd_m, capture_output=True, text=True, errors="replace", **NOWIN)
-                            if mr.returncode == 0 and merged_wav.is_file():
-                                merged_wav.replace(wav)
-                                wav_info(wav, fallback_ch=CICP_CH[cicp])
-                                return {"cut": first_valid_sec, "resumed": first_valid_sec, "error": tail}
-            except Exception:
-                pass
-            finally:
-                for fp in (tail_mp4, tail_wav, tail_script, merged_wav):
-                    fp.unlink(missing_ok=True)
+        if first_valid_sec and first_valid_sec < dur - 1.0 and mp4box and _decode_rest_and_merge(
+                dec, ffmpeg, mp4box, audio, wav, cicp, script, states, target_kind, target_id, carrier_pid, dur, a,
+                resume_sec=first_valid_sec):
+            return {"cut": first_valid_sec, "resumed": first_valid_sec, "error": tail}
 
         _create_silence_wav(ffmpeg, wav, dur, cicp)
-        if Path(wav).is_file() and Path(wav).stat().st_size >= 100:
+        if _wav_ok(wav):
             return {"cut": 0.0, "silent_fallback": True, "error": tail}
 
     raise Fail(f"O mpeghDecoder falhou ({Path(wav).name}): {tail}")
@@ -4990,7 +4957,7 @@ def apply_audio_margin(mp4box, src, out, t_in, src_tables=None, offset_ms=0.0):
             sil1 = max(0.0, v_end - sil0 - ent_["seg"] / at["mvts"]) if ent_ is not None else 0.0
             gaps = [f"{x:.2f} s {w}" for x, w in ((sil0, "no começo"), (sil1, "no fim")) if x > 0.005]
             lines.append(f"{tag}: atraso manual de {offset_ms:+g} ms aplicado (áudio {'mais tarde' if offset_ms > 0 else 'mais cedo'} que o vídeo), "
-                         + (f"sem silêncio" if not gaps else "com silêncio só onde a origem não tem áudio (" + ", ".join(gaps) + ")")
+                         + ("sem silêncio" if not gaps else "com silêncio só onde a origem não tem áudio (" + ", ".join(gaps) + ")")
                          + f" (margem de {(dts[i0] - dts[j0]) / ts:.2f} s antes e {(dts[j1] - dts[i1]) / ts:.2f} s depois, sem ser reproduzida)")
             continue
         lines.append(f"{tag}: margem de {(dts[i0] - dts[j0]) / ts:.2f} s antes e {(dts[j1] - dts[i1]) / ts:.2f} s depois (sem ser reproduzida)")
@@ -6848,12 +6815,6 @@ def cmd_dash_capture(a):
             clog("INFO", f"Apagado: {work_dir} ({n_files} arquivos, {human(n_bytes, 1)})")
     stop_live()
     return 0
-
-
-def set_output_hook(fn):
-    """Sends every text line the tools would print to fn(str) instead (None restores the console). For GUIs."""
-    global _OUT_HOOK
-    _OUT_HOOK = fn
 
 
 
